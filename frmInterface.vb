@@ -549,13 +549,19 @@ Public Class frmInterface
 
                 ' Obtener llave primaria de cachÃ© o de BD
                 If Not primaryKeyCache.TryGetValue(table_name, campo_llave) Then
-                    Dim tb_campo_llave As DataTable = tb_Recordset_MySQL_localAsync("SHOW COLUMNS FROM " & table_name & " WHERE Extra = 'auto_increment';")
-                    If tb_campo_llave.Rows.Count > 0 Then
-                        campo_llave = tb_campo_llave.Rows(0).Item("Field").ToString
-                    Else
-                        campo_llave = ""
+                    Dim filtroLlave As String = "Extra = 'auto_increment'"
+                    If String.Equals(table_name, "tb_transsang_solicitud_complemento", StringComparison.OrdinalIgnoreCase) Then
+                        filtroLlave = "`Key` = 'PRI'"
                     End If
-                    primaryKeyCache(table_name) = campo_llave
+                    Using esquema As DataTable = tb_Recordset_MySQL_localAsync("SHOW COLUMNS FROM " & table_name & " WHERE " & filtroLlave)
+                        campo_llave = If(esquema.Rows.Count = 1, esquema.Rows(0).Item("Field").ToString(), "")
+                    End Using
+                    If campo_llave <> "" Then primaryKeyCache(table_name) = campo_llave
+                End If
+
+                If String.IsNullOrWhiteSpace(campo_llave) Then
+                    AgregarLog(100, "Réplica: no se pudo identificar una llave local de " & table_name & ". El movimiento sigue pendiente.")
+                    Continue For
                 End If
 
                 If tb_his_replica_local.Rows(i).Item("tipo_operacion").ToString = "INSERT" Then
@@ -680,45 +686,12 @@ Public Class frmInterface
 
                 ElseIf tb_his_replica_local.Rows(i).Item("tipo_operacion").ToString = "DELETE" Then
 
-                    Dim eliminado As Boolean
-                    Select Case table_name.ToLowerInvariant()
-                        Case "tb_servicios_sistemas", "tb_servicios_sistemas_detalle"
-                            Dim movimiento As DataRow = tb_his_replica_local.Rows(i)
-                            If Not movimiento.Table.Columns.Contains("guid_system") OrElse
-                               String.IsNullOrWhiteSpace(movimiento("guid_system").ToString()) Then
-                                Dim idMovimiento As String = movimiento("id").ToString()
-                                Dim primerAviso As Boolean
-                                SyncLock borradosSinGuidAvisados
-                                    primerAviso = borradosSinGuidAvisados.Add(idMovimiento)
-                                End SyncLock
-                                If primerAviso Then
-                                    AgregarLog(100, "Réplica: falta guid_system para el DELETE de " & table_name &
-                                               ", movimiento " & idMovimiento & ". Sigue pendiente.")
-                                End If
-                                Continue For
-                            End If
-
-                            ' Con un GUID único, cero filas significa que el registro ya está ausente.
-                            eliminado = Delete_CentralAsync("DELETE FROM " & table_name & " WHERE guid_system = @guid",
-                                                            movimiento("guid_system").ToString())
-                            If Not eliminado Then
-                                AgregarLog(100, "Réplica: no se completó el DELETE de " & table_name &
-                                           ", movimiento " & movimiento("id").ToString() & ". Sigue pendiente.")
-                            End If
-                        Case Else
-                            campo_llave_value_id = tb_his_replica_local.Rows(i).Item("id_tabla_afectada").ToString
-                            eliminado = Delete_CentralAsync("DELETE FROM " & table_name & " WHERE " & campo_llave & " = " & campo_llave_value_id)
-                    End Select
-
-                    If eliminado Then
-
-                        Update_CentralAsync("fchactual", _
-                                       "fchActual = current_timestamp", _
-                                       "Id", 1)
-
-                        Update_localAsync("his_replica", _
-                                     "sinc = 0", _
-                                     "id", tb_his_replica_local.Rows(i).Item("id").ToString)
+                    If ProcesarBorradoReplica(table_name, tb_his_replica_local.Rows(i),
+                                             Function(sql) tb_Recordset_MySQL_localAsync(sql),
+                                             Function(sql, clave) tb_Recordset_MySQL_CentralAsync(sql, clave),
+                                             AddressOf Delete_CentralAsync,
+                                             Function(sql, parametros) Update_localAsync(sql, parametros, True)) Then
+                        Update_CentralAsync("fchactual", "fchActual = current_timestamp", "Id", 1)
                     End If
 
                 End If
@@ -946,15 +919,12 @@ Public Class frmInterface
 
                 ElseIf tb_his_replica_local.Rows(i).Item("tipo_operacion").ToString = "DELETE" Then
 
-                    If Delete_CentralAsyncALM("DELETE FROM " & table_name & " WHERE " & campo_llave & " = " & campo_llave_value_id) Then
-
-                        Update_CentralAsyncALM("fchactual", _
-                                       "fchActual = current_timestamp", _
-                                       "Id", 1)
-
-                        Update_localAsyncALM("his_replica", _
-                                     "sinc = 0", _
-                                     "id", tb_his_replica_local.Rows(i).Item("id").ToString)
+                    If ProcesarBorradoReplica(table_name, tb_his_replica_local.Rows(i),
+                                             Function(sql) tb_Recordset_MySQL_localAsyncALM(sql),
+                                             Function(sql, clave) tb_Recordset_MySQL_CentralAsyncALM(sql, clave),
+                                             AddressOf Delete_CentralAsyncALM,
+                                             Function(sql, parametros) Update_localAsyncALM(sql, parametros, True)) Then
+                        Update_CentralAsyncALM("fchactual", "fchActual = current_timestamp", "Id", 1)
                     End If
 
                 End If
@@ -1499,20 +1469,12 @@ Public Class frmInterface
 
                 ElseIf tb_his_replica_local.Rows(i).Item("tipo_operacion").ToString = "DELETE" Then
 
-                    Dim tb_campo_llave As DataTable
-                    tb_campo_llave = tb_Recordset_MySQL_local("SHOW COLUMNS FROM " & table_name & " WHERE Extra = 'auto_increment';")
-                    campo_llave = tb_campo_llave.Rows(0).Item("Field").ToString
-                    campo_llave_value_id = tb_his_replica_local.Rows(i).Item("id_tabla_afectada").ToString
-
-                    If Delete_Central("DELETE FROM " & table_name & " WHERE " & campo_llave & " = " & campo_llave_value_id) Then
-
-                        Update_Central("fchactual", _
-                                       "fchActual = current_timestamp", _
-                                       "Id", 1)
-
-                        Update_local("his_replica", _
-                                     "sinc = 0", _
-                                     "id", tb_his_replica_local.Rows(i).Item("id").ToString)
+                    If ProcesarBorradoReplica(table_name, tb_his_replica_local.Rows(i),
+                                             Function(sql) tb_Recordset_MySQL_local(sql),
+                                             Function(sql, clave) tb_Recordset_MySQL_Central(sql, clave),
+                                             AddressOf Delete_Central,
+                                             Function(sql, parametros) Update_local(sql, parametros, True)) Then
+                        Update_Central("fchactual", "fchActual = current_timestamp", "Id", 1)
                     End If
 
                 End If
@@ -1718,20 +1680,12 @@ Public Class frmInterface
 
                 ElseIf tb_his_replica_local.Rows(i).Item("tipo_operacion").ToString = "DELETE" Then
 
-                    Dim tb_campo_llave As DataTable
-                    tb_campo_llave = tb_Recordset_MySQL_local("SHOW COLUMNS FROM " & table_name & " WHERE Extra = 'auto_increment';")
-                    campo_llave = tb_campo_llave.Rows(0).Item("Field").ToString
-                    campo_llave_value_id = tb_his_replica_local.Rows(i).Item("id_tabla_afectada").ToString
-
-                    If Delete_Central("DELETE FROM " & table_name & " WHERE " & campo_llave & " = " & campo_llave_value_id) Then
-
-                        Update_Central("fchactual", _
-                                       "fchActual = current_timestamp", _
-                                       "Id", 1)
-
-                        Update_local("his_replica", _
-                                     "sinc = 0", _
-                                     "id", tb_his_replica_local.Rows(i).Item("id").ToString)
+                    If ProcesarBorradoReplica(table_name, tb_his_replica_local.Rows(i),
+                                             Function(sql) tb_Recordset_MySQL_local(sql),
+                                             Function(sql, clave) tb_Recordset_MySQL_Central(sql, clave),
+                                             AddressOf Delete_Central,
+                                             Function(sql, parametros) Update_local(sql, parametros, True)) Then
+                        Update_Central("fchactual", "fchActual = current_timestamp", "Id", 1)
                     End If
 
                 End If
@@ -1931,20 +1885,12 @@ Public Class frmInterface
 
                 ElseIf tb_his_replica_local.Rows(i).Item("tipo_operacion").ToString = "DELETE" Then
 
-                    Dim tb_campo_llave As DataTable
-                    tb_campo_llave = tb_Recordset_MySQL_local("SHOW COLUMNS FROM " & table_name & " WHERE Extra = 'auto_increment';")
-                    campo_llave = tb_campo_llave.Rows(0).Item("Field").ToString
-                    campo_llave_value_id = tb_his_replica_local.Rows(i).Item("id_tabla_afectada").ToString
-
-                    If Delete_Central("DELETE FROM " & table_name & " WHERE " & campo_llave & " = " & campo_llave_value_id) Then
-
-                        Update_Central("fchactual", _
-                                       "fchActual = current_timestamp", _
-                                       "Id", 1)
-
-                        Update_local("his_replica", _
-                                     "sinc = 0", _
-                                     "id", tb_his_replica_local.Rows(i).Item("id").ToString)
+                    If ProcesarBorradoReplica(table_name, tb_his_replica_local.Rows(i),
+                                             Function(sql) tb_Recordset_MySQL_local(sql),
+                                             Function(sql, clave) tb_Recordset_MySQL_Central(sql, clave),
+                                             AddressOf Delete_Central,
+                                             Function(sql, parametros) Update_local(sql, parametros, True)) Then
+                        Update_Central("fchactual", "fchActual = current_timestamp", "Id", 1)
                     End If
 
                 End If
@@ -1988,6 +1934,93 @@ Public Class frmInterface
 
     End Sub
 
+
+    Private Function ProcesarBorradoReplica(ByVal tabla As String, ByVal movimiento As DataRow,
+                                            ByVal consultarLocal As Func(Of String, DataTable),
+                                            ByVal consultarPortal As Func(Of String, Object, DataTable),
+                                            ByVal borrarPortal As Func(Of String, Object, Boolean),
+                                            ByVal actualizarCola As Func(Of String, Dictionary(Of String, Object), Boolean)) As Boolean
+        Dim idFila As Long
+        Dim idMovimiento As Long
+        Dim referencia As String = tabla & ", movimiento " & movimiento("id").ToString() & ". Sigue pendiente."
+        If Not Long.TryParse(movimiento("id_tabla_afectada").ToString(), idFila) OrElse idFila <= 0 OrElse
+           Not Long.TryParse(movimiento("id").ToString(), idMovimiento) OrElse idMovimiento <= 0 Then
+            AgregarLog(100, "Réplica: identidad inválida para DELETE de " & referencia)
+            Return False
+        End If
+
+        Dim tablaSql As String = "`" & tabla.Replace("`", "``") & "`"
+        Dim campoId As String
+        Dim usaGuid As Boolean
+        Using esquema As DataTable = consultarLocal("SHOW COLUMNS FROM " & tablaSql)
+            Dim autoincrementos = esquema.Rows.Cast(Of DataRow)().Where(Function(c) c("Extra").ToString().IndexOf("auto_increment", StringComparison.OrdinalIgnoreCase) >= 0).ToArray()
+            Dim llaves = If(autoincrementos.Length > 0, autoincrementos,
+                           esquema.Rows.Cast(Of DataRow)().Where(Function(c) c("Key").ToString() = "PRI").ToArray())
+            If llaves.Length <> 1 Then
+                AgregarLog(100, "Réplica: no se pudo identificar la llave para DELETE de " & referencia)
+                Return False
+            End If
+            campoId = llaves(0)("Field").ToString()
+            usaGuid = esquema.Rows.Cast(Of DataRow)().Any(Function(c) String.Equals(c("Field").ToString(), "guid_system", StringComparison.OrdinalIgnoreCase)) OrElse
+                      String.Equals(tabla, "tb_servicios_sistemas", StringComparison.OrdinalIgnoreCase) OrElse
+                      String.Equals(tabla, "tb_servicios_sistemas_detalle", StringComparison.OrdinalIgnoreCase)
+        End Using
+
+        Dim clavePortal As Object = idFila
+        Dim campoPortal As String = campoId
+        Dim filtroIdentidadCola As String = ""
+        If usaGuid Then
+            clavePortal = If(movimiento.Table.Columns.Contains("guid_system"), movimiento("guid_system"), DBNull.Value)
+            Dim binario As Byte() = TryCast(clavePortal, Byte())
+            If IsDBNull(clavePortal) OrElse If(binario Is Nothing, String.IsNullOrWhiteSpace(clavePortal.ToString()), binario.Length = 0) Then
+                Dim primerAviso As Boolean
+                SyncLock borradosSinGuidAvisados
+                    primerAviso = borradosSinGuidAvisados.Add(movimiento("id").ToString())
+                End SyncLock
+                If primerAviso Then AgregarLog(100, "Réplica: falta guid_system para el DELETE de " & referencia)
+                Return False
+            End If
+            campoPortal = "guid_system"
+            filtroIdentidadCola = " AND r.guid_system = @clave"
+        End If
+
+        Dim campoIdSql As String = "`" & campoId.Replace("`", "``") & "`"
+        Dim filtroLocal As String = " FROM " & tablaSql & " WHERE " & campoIdSql & " = "
+        Using local As DataTable = consultarLocal("SELECT COUNT(*)" & filtroLocal & idFila.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            If local.Rows.Count <> 1 OrElse local.Rows(0)(0).ToString() <> "0" Then
+                AgregarLog(100, "Réplica: no se confirmó la ausencia local para DELETE de " & referencia)
+                Return False
+            End If
+        End Using
+
+        Dim destino As String = " FROM " & tablaSql & " WHERE `" & campoPortal.Replace("`", "``") & "` = "
+        If Not borrarPortal("DELETE" & destino & "@clave", clavePortal) Then
+            AgregarLog(100, "Réplica: falló el DELETE en el portal de " & referencia)
+            Return False
+        End If
+        Using portal As DataTable = consultarPortal("SELECT COUNT(*)" & destino & "@guid", clavePortal)
+            If portal.Rows.Count <> 1 OrElse portal.Rows(0)(0).ToString() <> "0" Then
+                AgregarLog(100, "Réplica: no se confirmó la ausencia en el portal después del DELETE de " & referencia)
+                Return False
+            End If
+        End Using
+
+        ' Confirma el DELETE y cierra únicamente las altas y actualizaciones anteriores de la misma identidad.
+        Dim parametros As New Dictionary(Of String, Object) From {
+            {"@idMovimiento", idMovimiento}, {"@tabla", tabla}, {"@idFila", idFila}
+        }
+        If usaGuid Then parametros.Add("@clave", clavePortal)
+        Dim sql As String = "UPDATE his_replica r SET r.sinc = 0 WHERE r.sinc = 1 " &
+                            "AND r.tabla_afectada = @tabla AND r.id_tabla_afectada = @idFila" & filtroIdentidadCola &
+                            " AND ((r.id = @idMovimiento AND r.tipo_operacion = 'DELETE') " &
+                            "OR (r.id < @idMovimiento AND r.tipo_operacion IN ('INSERT','UPDATE'))) " &
+                            "AND NOT EXISTS (SELECT 1" & filtroLocal & "@idFila)"
+        If Not actualizarCola(sql, parametros) Then
+            AgregarLog(100, "Réplica: no se cerró el movimiento DELETE de " & referencia)
+            Return False
+        End If
+        Return True
+    End Function
 
     Private Function CerrarReplicaFilaEliminada(ByVal tabla As String, ByVal campoId As String, ByVal idLocal As String,
                                                ByVal datosLocales As DataTable, ByVal movimiento As DataRow,
@@ -3213,7 +3246,7 @@ no_insertar_cx:
         End SyncLock
     End Function
 
-    Public Function Delete_CentralAsync(ByVal Cadena As String, Optional ByVal guidSistema As String = Nothing) As Boolean
+    Public Function Delete_CentralAsync(ByVal Cadena As String, Optional ByVal claveReplica As Object = Nothing) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
         SyncLock bloqueoConexionCentral
@@ -3224,7 +3257,7 @@ no_insertar_cx:
             End If
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsync)
-                    If guidSistema IsNot Nothing Then cmm_Comando.Parameters.AddWithValue("@guid", guidSistema)
+                    If claveReplica IsNot Nothing Then cmm_Comando.Parameters.AddWithValue("@clave", claveReplica)
                     cmm_Comando.ExecuteNonQuery()
                 End Using
                 Return True
@@ -3425,7 +3458,7 @@ no_insertar_cx:
         End SyncLock
     End Function
 
-    Public Function Delete_CentralAsyncALM(ByVal Cadena As String) As Boolean
+    Public Function Delete_CentralAsyncALM(ByVal Cadena As String, Optional ByVal claveReplica As Object = Nothing) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
         SyncLock bloqueoConexionCentral
@@ -3436,6 +3469,7 @@ no_insertar_cx:
             End If
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsyncALM)
+                    If claveReplica IsNot Nothing Then cmm_Comando.Parameters.AddWithValue("@clave", claveReplica)
                     cmm_Comando.ExecuteNonQuery()
                 End Using
                 Return True
@@ -3685,7 +3719,7 @@ intenta_otravz:
 
     End Function
 
-    Public Function Delete_Central(ByVal Cadena As String) As Boolean
+    Public Function Delete_Central(ByVal Cadena As String, Optional ByVal claveReplica As Object = Nothing) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
         SyncLock bloqueoConexionCentral
@@ -3696,6 +3730,7 @@ intenta_otravz:
             End If
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_Central)
+                    If claveReplica IsNot Nothing Then cmm_Comando.Parameters.AddWithValue("@clave", claveReplica)
                     cmm_Comando.ExecuteNonQuery()
                 End Using
                 Return True
@@ -3738,7 +3773,8 @@ intenta_otravz:
 
     End Function
 
-    Public Function Update_local(ByVal Cadena As String, Optional ByVal parametros As Dictionary(Of String, Object) = Nothing) As Boolean
+    Public Function Update_local(ByVal Cadena As String, Optional ByVal parametros As Dictionary(Of String, Object) = Nothing,
+                                 Optional ByVal aceptarVariasFilas As Boolean = False) As Boolean
 
         Dim cmm_Comando As New Global.MySqlConnector.MySqlCommand(Cadena, cx_MySQL_local)
         If parametros IsNot Nothing Then
@@ -3751,7 +3787,7 @@ intenta_otravz:
 intenta_otravz:
             If cx_MySQL_local.State = ConnectionState.Closed Then cx_MySQL_local.Open()
             Dim filas As Integer = cmm_Comando.ExecuteNonQuery()
-            If parametros IsNot Nothing AndAlso filas <> 1 Then Return False
+            If parametros IsNot Nothing AndAlso (filas <= 0 OrElse (Not aceptarVariasFilas AndAlso filas <> 1)) Then Return False
         Catch ex As Exception
             If cx_MySQL_local.State = ConnectionState.Closed Then
                 ciclo = ciclo + 1
@@ -3929,7 +3965,8 @@ intenta_otravz:
 
     End Function
 
-    Public Function Update_localAsync(ByVal Cadena As String, Optional ByVal parametros As Dictionary(Of String, Object) = Nothing) As Boolean
+    Public Function Update_localAsync(ByVal Cadena As String, Optional ByVal parametros As Dictionary(Of String, Object) = Nothing,
+                                 Optional ByVal aceptarVariasFilas As Boolean = False) As Boolean
         Using cmm_Comando As New Global.MySqlConnector.MySqlCommand(Cadena, cx_MySQL_localAsync)
             If parametros IsNot Nothing Then
                 For Each parametro As KeyValuePair(Of String, Object) In parametros
@@ -3942,7 +3979,7 @@ intenta_otravz:
 intenta_otravz:
                 If cx_MySQL_localAsync.State = ConnectionState.Closed Then cx_MySQL_localAsync.Open()
                 Dim filas As Integer = cmm_Comando.ExecuteNonQuery()
-                If parametros IsNot Nothing AndAlso filas <> 1 Then Return False
+                If parametros IsNot Nothing AndAlso (filas <= 0 OrElse (Not aceptarVariasFilas AndAlso filas <> 1)) Then Return False
             Catch ex As Exception
                 If cx_MySQL_localAsync.State = ConnectionState.Closed Then
                     ciclo = ciclo + 1
@@ -4063,7 +4100,8 @@ intenta_otravz:
 
     End Function
 
-    Public Function Update_localAsyncALM(ByVal Cadena As String, Optional ByVal parametros As Dictionary(Of String, Object) = Nothing) As Boolean
+    Public Function Update_localAsyncALM(ByVal Cadena As String, Optional ByVal parametros As Dictionary(Of String, Object) = Nothing,
+                                 Optional ByVal aceptarVariasFilas As Boolean = False) As Boolean
         Using cmm_Comando As New Global.MySqlConnector.MySqlCommand(Cadena, cx_MySQL_localAsyncALM)
             If parametros IsNot Nothing Then
                 For Each parametro As KeyValuePair(Of String, Object) In parametros
@@ -4076,7 +4114,7 @@ intenta_otravz:
 intenta_otravz:
                 If cx_MySQL_localAsyncALM.State = ConnectionState.Closed Then cx_MySQL_localAsyncALM.Open()
                 Dim filas As Integer = cmm_Comando.ExecuteNonQuery()
-                If parametros IsNot Nothing AndAlso filas <> 1 Then Return False
+                If parametros IsNot Nothing AndAlso (filas <= 0 OrElse (Not aceptarVariasFilas AndAlso filas <> 1)) Then Return False
             Catch ex As Exception
                 If cx_MySQL_localAsyncALM.State = ConnectionState.Closed Then
                     ciclo = ciclo + 1

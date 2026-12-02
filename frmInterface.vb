@@ -2083,6 +2083,88 @@ Public Class frmInterface
         Return False
     End Function
 
+    Private Function PrepararActualizacionDocumento(ByVal tabla As String, ByVal fila As DataRow) As Boolean
+        Dim esDocumento As Boolean = String.Equals(tabla, "tb_ts_doctos", StringComparison.OrdinalIgnoreCase)
+        Dim idDocumento As Long
+        If Not Long.TryParse(fila(If(esDocumento, "Id", "idDocto")).ToString(), idDocumento) OrElse idDocumento <= 0 Then Return False
+
+        Dim lecturaCompleta As Boolean
+        If esDocumento Then
+            Using referencias As DataTable = tb_Recordset_MySQL_local(
+                "SELECT * FROM tb_ts_doctos_ftp WHERE idDocto = @clave ORDER BY Id", idDocumento, lecturaCompleta)
+                If Not lecturaCompleta Then Return False
+                Dim faltantes As List(Of DataRow)
+                Using referenciasPortal As DataTable = tb_Recordset_MySQL_Central(
+                    "SELECT Id FROM tb_ts_doctos_ftp WHERE idDocto = @guid", idDocumento)
+                    If Not referenciasPortal.Columns.Contains("Id") Then Return False
+                    Dim idsPortal As New HashSet(Of Long)(referenciasPortal.Rows.Cast(Of DataRow)().
+                        Select(Function(referencia) Convert.ToInt64(referencia("Id"))))
+                    faltantes = referencias.Rows.Cast(Of DataRow)().
+                        Where(Function(referencia) Not idsPortal.Contains(Convert.ToInt64(referencia("Id")))).ToList()
+                End Using
+                If Not AsegurarFilaDocumentoPortal("tb_ts_doctos", fila, referencias.Rows.Count > 0,
+                                                   validarIdentidad:=faltantes.Count > 0) Then Return False
+                For Each referencia As DataRow In faltantes
+                    If Not AsegurarFilaDocumentoPortal("tb_ts_doctos_ftp", referencia, True) Then Return False
+                Next
+                Return True
+            End Using
+        End If
+
+        Using documentos As DataTable = tb_Recordset_MySQL_local(
+            "SELECT * FROM tb_ts_doctos WHERE Id = @clave", idDocumento, lecturaCompleta)
+            Return lecturaCompleta AndAlso documentos.Rows.Count = 1 AndAlso
+                   AsegurarFilaDocumentoPortal("tb_ts_doctos", documentos.Rows(0), True) AndAlso
+                   AsegurarFilaDocumentoPortal("tb_ts_doctos_ftp", fila, True)
+        End Using
+    End Function
+
+    Private Function AsegurarFilaDocumentoPortal(ByVal tabla As String, ByVal fila As DataRow, ByVal permitirAlta As Boolean,
+                                                  Optional ByVal validarIdentidad As Boolean = True) As Boolean
+        Dim id As Long
+        If Not Long.TryParse(fila("Id").ToString(), id) OrElse id <= 0 Then Return False
+
+        Dim identidad As String() = If(tabla = "tb_ts_doctos",
+            New String() {"ccvepaciente", "iNumExpediente", "clues"}, New String() {"idDocto"})
+        Dim filtro As String = " FROM " & tabla & " WHERE Id = @guid"
+        Using portal As DataTable = tb_Recordset_MySQL_Central("SELECT Id, " & String.Join(", ", identidad) & filtro, id)
+            ' Un resultado sin columnas indica que la consulta no se completó.
+            If portal.Columns.Count <> identidad.Length + 1 OrElse portal.Rows.Count > 1 Then Return False
+            If portal.Rows.Count = 1 Then
+                ' Una clave ocupada por otro expediente o documento requiere revisión.
+                Return Not validarIdentidad OrElse identidad.All(Function(campo) Object.Equals(fila(campo), portal.Rows(0)(campo)))
+            End If
+        End Using
+        If Not permitirAlta Then Return False
+
+        Dim asignaciones As New List(Of String)()
+        Dim parametros As New Dictionary(Of String, Object)()
+        For Each columna As DataColumn In fila.Table.Columns
+            Dim parametro As String = "@valor" & parametros.Count.ToString()
+            asignaciones.Add("`" & columna.ColumnName.Replace("`", "``") & "` = " & parametro)
+            parametros.Add(parametro, fila(columna))
+        Next
+        ' El INSERT explícito conserva la clave local y evita sobrescribir una fila creada en paralelo.
+        If Not Update_Central("INSERT INTO " & tabla & " SET " & String.Join(", ", asignaciones), parametros) Then Return False
+
+        Using portal As DataTable = tb_Recordset_MySQL_Central("SELECT *" & filtro, id)
+            If portal.Rows.Count <> 1 Then Return False
+            For Each columna As DataColumn In fila.Table.Columns
+                If Not portal.Columns.Contains(columna.ColumnName) Then Return False
+                Dim original As Object = fila(columna)
+                Dim copia As Object = portal.Rows(0)(columna.ColumnName)
+                Dim originalBinario As Byte() = TryCast(original, Byte())
+                If originalBinario Is Nothing Then
+                    If Not Object.Equals(original, copia) Then Return False
+                Else
+                    Dim copiaBinaria As Byte() = TryCast(copia, Byte())
+                    If copiaBinaria Is Nothing OrElse Not originalBinario.SequenceEqual(copiaBinaria) Then Return False
+                End If
+            Next
+        End Using
+        Return True
+    End Function
+
     Private Function CompletarActualizacionReplica(ByVal tabla As String, ByVal campoId As String, ByVal idLocal As Long,
                                                    ByVal datosLocales As DataTable, ByVal movimiento As DataRow,
                                                    ByVal lecturaCompleta As Boolean, ByVal consultar As Func(Of String, Object, DataTable),
@@ -2098,6 +2180,14 @@ Public Class frmInterface
         End If
 
         Dim fila As DataRow = datosLocales.Rows(0)
+        If String.Equals(tabla, "tb_ts_doctos", StringComparison.OrdinalIgnoreCase) OrElse
+           String.Equals(tabla, "tb_ts_doctos_ftp", StringComparison.OrdinalIgnoreCase) Then
+            If Not lecturaCompleta OrElse Not PrepararActualizacionDocumento(tabla, fila) Then
+                AgregarLog(100, "Réplica: no se confirmó el documento y su referencia FTP en el portal para " & referencia)
+                Return False
+            End If
+        End If
+
         Dim campoPortal As String = campoId
         Dim clavePortal As Object = idLocal
         Dim excluidas As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {campoId, "guid_system"}

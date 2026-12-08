@@ -9,6 +9,10 @@ Imports Newtonsoft.Json
 
 Public Class frmInterface
 
+    Private Const FTP_Remoto_Host As String = "ftp://histomedic.mx"
+    Private Const FTP_Remoto_Usuario As String = "ftp_admin@histomedic.mx"
+    Private Const FTP_Remoto_Password As String = "Jhytmd2cKb*5"
+
     Public cnn_MySQL_Admin As New MySqlConnector.MySqlConnection
     Public cnn_MySQL_Central As New MySqlConnector.MySqlConnection
     Public cnn_MySQL_Local As New MySqlConnector.MySqlConnection
@@ -43,6 +47,9 @@ Public Class frmInterface
 
     Private cts As CancellationTokenSource
     Private export_hosting_tarea As Task
+    Private ReadOnly cancelarCargaEstudios As New CancellationTokenSource()
+    Private cargaEstudiosTarea As Task
+    Private cadenaLocalEstudios As String = ""
 
     ' Los comandos y el cierre de canales centrales usan el mismo bloqueo.
     Private ReadOnly bloqueoConexionCentral As New Object()
@@ -482,6 +489,146 @@ Public Class frmInterface
 
     End Sub
 
+    Private Sub EjecutarCargaEstudios(ByVal cadenaLocal As String, ByVal token As CancellationToken)
+        Dim ultimoId As Long = 0
+        While Not token.IsCancellationRequested
+            If Not PuedeCargarEstudios(token) Then
+                token.WaitHandle.WaitOne(1000)
+                Continue While
+            End If
+
+            Try
+                Using conexion As New MySqlConnector.MySqlConnection(cadenaLocal)
+                    conexion.Open()
+                    If PuedeCargarEstudios(token) Then ExportarArchivosEstudiosEscritos(conexion, token, ultimoId)
+                End Using
+            Catch ex As Exception
+                LogEventos.Escribir("ExportarArchivosEstudiosEscritos: " & ex.GetType().Name)
+            End Try
+            token.WaitHandle.WaitOne(30000)
+        End While
+    End Sub
+
+    Private Function PuedeCargarEstudios(ByVal token As CancellationToken) As Boolean
+        Return Not token.IsCancellationRequested AndAlso CentralDisponible AndAlso
+               Volatile.Read(robotActivo) = 1 AndAlso Volatile.Read(cerrandoRobot) = 0
+    End Function
+
+    Private Sub ExportarArchivosEstudiosEscritos(ByVal conexion As MySqlConnector.MySqlConnection,
+                                                 ByVal token As CancellationToken, ByRef ultimoId As Long)
+        Const tamanoLote As Integer = 5
+        Using pendientes As New DataTable()
+            Using consulta As New MySqlConnector.MySqlCommand(
+                "SELECT Id, documento_ftp FROM tb_estudiosapoyoresescrito_ftp WHERE sinc = 1 AND Id > @ultimoId ORDER BY Id LIMIT @limite", conexion)
+                consulta.Parameters.AddWithValue("@ultimoId", ultimoId)
+                consulta.Parameters.AddWithValue("@limite", tamanoLote)
+                Using lector As MySqlConnector.MySqlDataReader = consulta.ExecuteReader()
+                    pendientes.Load(lector)
+                End Using
+            End Using
+            If pendientes.Rows.Count = 0 Then
+                ultimoId = 0
+                Return
+            End If
+
+            Dim unidad As String = Me.CLUES.Trim()
+            If Not System.Text.RegularExpressions.Regex.IsMatch(unidad, "\A[A-Za-z0-9]+\z") Then
+                LogEventos.Escribir("Archivos de estudios escritos: falta un CLUES válido. Los archivos siguen pendientes.")
+                Return
+            End If
+            Dim carpetaLocal As String = Me.FTP_IP.TrimEnd("/"c) & "/TB_ESTUDIOSAPOYORESESCRITO/"
+            Dim carpetaLaboratorio As String = FTP_Remoto_Host & "/portal.histomedic.mx/Assets/files/laboratorio"
+            Dim carpetaPortal As String = carpetaLaboratorio & "/" & Uri.EscapeDataString(unidad)
+            AsegurarCarpetaEstudiosPortal(carpetaLaboratorio)
+            AsegurarCarpetaEstudiosPortal(carpetaPortal)
+
+            For Each fila As DataRow In pendientes.Rows
+                If Not PuedeCargarEstudios(token) Then Return
+                Dim id As Long = Convert.ToInt64(fila("Id"))
+                ultimoId = id
+                Dim temporal As String = Nothing
+                Try
+                    Dim referencia As String = fila("documento_ftp").ToString()
+                    Dim nombre As String = Path.GetFileName(referencia)
+                    If String.IsNullOrWhiteSpace(nombre) OrElse nombre <> referencia OrElse nombre = "." OrElse nombre = ".." OrElse
+                       nombre.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 Then
+                        Throw New InvalidOperationException("El registro no contiene un nombre de archivo válido.")
+                    End If
+
+                    Dim segmento As String = Uri.EscapeDataString(nombre)
+                    temporal = Path.GetTempFileName()
+                    My.Computer.Network.DownloadFile(carpetaLocal & segmento, temporal, Me.FTP_USUARIO, Me.FTP_PASSWORD, False, 15000, True)
+                    If Not PuedeCargarEstudios(token) Then Return
+                    Dim solicitud As FtpWebRequest = CrearSolicitudFtpEstudios(carpetaPortal & "/" & segmento, WebRequestMethods.Ftp.UploadFile)
+                    Using archivo As FileStream = File.OpenRead(temporal)
+                        If archivo.Length = 0 Then Throw New IOException("El archivo local está vacío.")
+                        solicitud.ContentLength = archivo.Length
+                        Using salida As Stream = solicitud.GetRequestStream()
+                            archivo.CopyTo(salida)
+                        End Using
+                    End Using
+                    Using respuesta As FtpWebResponse = DirectCast(solicitud.GetResponse(), FtpWebResponse)
+                        If CInt(respuesta.StatusCode) < 200 OrElse CInt(respuesta.StatusCode) >= 300 Then Throw New IOException("El FTP no confirmó la carga.")
+                    End Using
+
+                    Using confirmar As New MySqlConnector.MySqlCommand(
+                        "UPDATE tb_estudiosapoyoresescrito_ftp SET sinc = 0 WHERE Id = @id AND sinc = 1 AND documento_ftp <=> @referencia", conexion)
+                        confirmar.Parameters.AddWithValue("@id", id)
+                        confirmar.Parameters.AddWithValue("@referencia", referencia)
+                        If confirmar.ExecuteNonQuery() <> 1 Then
+                            LogEventos.Escribir("Archivos de estudios escritos: el FTP confirmó la carga, pero no se cerró el pendiente ID " & id & ".")
+                        End If
+                    End Using
+                Catch ex As WebException
+                    Using respuesta As FtpWebResponse = TryCast(ex.Response, FtpWebResponse)
+                        Dim estado As String = If(respuesta Is Nothing, ex.Status.ToString(), CInt(respuesta.StatusCode).ToString())
+                        LogEventos.Escribir("Archivos de estudios escritos: transferencia pendiente para ID " & id & ". FTP " & estado & ".")
+                    End Using
+                Catch ex As Exception
+                    LogEventos.Escribir("Archivos de estudios escritos: transferencia pendiente para ID " & id & ". " & ex.GetType().Name & ".")
+                Finally
+                    If temporal IsNot Nothing Then
+                        Try
+                            File.Delete(temporal)
+                        Catch ex As Exception
+                            LogEventos.Escribir("Archivos de estudios escritos: no se pudo limpiar el temporal del ID " & id & ".")
+                        End Try
+                    End If
+                End Try
+            Next
+            If pendientes.Rows.Count < tamanoLote Then ultimoId = 0
+        End Using
+    End Sub
+
+    Private Sub AsegurarCarpetaEstudiosPortal(ByVal carpeta As String)
+        Try
+            Using respuesta As FtpWebResponse = DirectCast(CrearSolicitudFtpEstudios(carpeta, WebRequestMethods.Ftp.MakeDirectory).GetResponse(), FtpWebResponse)
+            End Using
+        Catch ex As WebException
+            Using respuesta As FtpWebResponse = TryCast(ex.Response, FtpWebResponse)
+                If respuesta Is Nothing OrElse respuesta.StatusCode <> FtpStatusCode.ActionNotTakenFileUnavailable Then Throw
+            End Using
+            ' El servidor también devuelve 550 si la carpeta ya existe; verificar que sea accesible.
+            Using respuesta As FtpWebResponse = DirectCast(CrearSolicitudFtpEstudios(carpeta & "/", WebRequestMethods.Ftp.ListDirectory).GetResponse(), FtpWebResponse)
+                Using listado As Stream = respuesta.GetResponseStream()
+                    listado.CopyTo(Stream.Null)
+                End Using
+            End Using
+        End Try
+    End Sub
+
+    Private Function CrearSolicitudFtpEstudios(ByVal ruta As String, ByVal metodo As String) As FtpWebRequest
+        Dim solicitud As FtpWebRequest = DirectCast(WebRequest.Create(ruta), FtpWebRequest)
+        solicitud.Method = metodo
+        solicitud.Credentials = New NetworkCredential(FTP_Remoto_Usuario, FTP_Remoto_Password)
+        solicitud.UseBinary = True
+        solicitud.UsePassive = True
+        solicitud.KeepAlive = False
+        solicitud.Timeout = 15000
+        solicitud.ReadWriteTimeout = 15000
+        Return solicitud
+    End Function
+
     ''' <summary>
     ''' Sube al hosting el bloque de tablas que no estan en GetQuery_TablasAlmacen, GetQuery_TablasEnlace, GetQuery_TablasEstudios, GetQuery_TablasMedicas
     ''' </summary>
@@ -494,14 +641,11 @@ Public Class frmInterface
             Dim limittext As String = Volatile.Read(limiteRegistrosExportacion).ToString(System.Globalization.CultureInfo.InvariantCulture)
 
             Dim tb_his_replica_local As DataTable
+            Dim tablasOtrasRutas As String = String.Join(", ", {GetQuery_TablasAlmacen(), GetQuery_TablasEnlace(),
+                                                               GetQuery_TablasEstudios(), GetQuery_TablasMedicas()})
             tb_his_replica_local = tb_Recordset_MySQL_localAsync("Select * from his_replica " & _
                                                                  "WHERE " & _
-                                                                 "tabla_afectada NOT IN (" & _
-                                                                 "" & GetQuery_TablasAlmacen().Trim & ", " & _
-                                                                 "" & GetQuery_TablasEnlace().Trim & ", " & _
-                                                                 "" & GetQuery_TablasEstudios().Trim & ", " & _
-                                                                 "" & GetQuery_TablasMedicas().Trim & "" & _
-                                                                 ") and " & _
+                                                                 "tabla_afectada NOT IN (" & tablasOtrasRutas & ") and " & _
                                                                  "sinc = 1 " & _
                                                                  "order by id LIMIT " & limittext & "")
 
@@ -716,15 +860,7 @@ Public Class frmInterface
             Next
 
             '== Eliminar Cargados === 
-            Delete_localAsync("DELETE from his_replica " & _
-                                "WHERE " & _
-                                "tabla_afectada NOT IN (" & _
-                                "" & GetQuery_TablasAlmacen() & "" & _
-                                "" & GetQuery_TablasEnlace() & "" & _
-                                "" & GetQuery_TablasEstudios() & "" & _
-                                "" & GetQuery_TablasMedicas() & "" & _
-                                ") and " & _
-                                "sinc = 0 ")
+            LimpiarReplicaProcesada(cx_MySQL_localAsync, tablasOtrasRutas, excluir:=True)
             '== Eliminar Cargados === 
 
             Try
@@ -949,12 +1085,7 @@ Public Class frmInterface
             Next
 
             '== Eliminar Cargados === 
-            Delete_localAsync("DELETE from his_replica " & _
-                                "WHERE " & _
-                                "tabla_afectada IN (" & _
-                                "" & GetQuery_TablasAlmacen() & "" & _
-                                ") and " & _
-                                "sinc = 0 ")
+            LimpiarReplicaProcesada(cx_MySQL_localAsyncALM, GetQuery_TablasAlmacen())
             '== Eliminar Cargados === 
 
             Try
@@ -1494,12 +1625,7 @@ Public Class frmInterface
 
 
             '== Eliminar Cargados === 
-            Delete_localAsync("DELETE from his_replica " & _
-                                "WHERE " & _
-                                "tabla_afectada IN (" & _
-                                "" & GetQuery_TablasEnlace() & "" & _
-                                ") and " & _
-                                "sinc = 0 ")
+            LimpiarReplicaProcesada(cx_MySQL_local, GetQuery_TablasEnlace())
             '== Eliminar Cargados === 
 
             Try
@@ -1699,12 +1825,7 @@ Public Class frmInterface
             Next
 
             '== Eliminar Cargados === 
-            Delete_localAsync("DELETE from his_replica " & _
-                                "WHERE " & _
-                                "tabla_afectada IN (" & _
-                                "" & GetQuery_TablasEstudios() & "" & _
-                                ") and " & _
-                                "sinc = 0")
+            LimpiarReplicaProcesada(cx_MySQL_local, GetQuery_TablasEstudios())
             '== Eliminar Cargados === 
 
             Try
@@ -1909,12 +2030,7 @@ Public Class frmInterface
             Next
 
             '== Eliminar Cargados === 
-            Delete_localAsync("DELETE from his_replica " & _
-                                "WHERE " & _
-                                "tabla_afectada IN (" & _
-                                "" & GetQuery_TablasMedicas() & "" & _
-                                ") and " & _
-                                "sinc = 0 ")
+            LimpiarReplicaProcesada(cx_MySQL_local, GetQuery_TablasMedicas())
             '== Eliminar Cargados === 
 
             Try
@@ -2200,6 +2316,8 @@ Public Class frmInterface
                 excluidas.UnionWith({"estatus_control_interno", "control_interno_correcciones"})
             Case "tb_almacen_existencias_series2"
                 excluidas.UnionWith({"foto", "sinc"})
+            Case "tb_estudiosapoyoresescrito_ftp"
+                excluidas.Add("sinc")
         End Select
 
         If datosLocales.Columns.Contains("guid_system") Then
@@ -2399,6 +2517,11 @@ Public Class frmInterface
 
         SyncLock bloqueoProcesoSP
             If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 Then Return
+            If (cargaEstudiosTarea Is Nothing OrElse cargaEstudiosTarea.IsCompleted) AndAlso Not String.IsNullOrWhiteSpace(cadenaLocalEstudios) Then
+                Dim conexionEstudios As String = cadenaLocalEstudios
+                Dim tokenEstudios As CancellationToken = cancelarCargaEstudios.Token
+                cargaEstudiosTarea = Task.Run(Sub() EjecutarCargaEstudios(conexionEstudios, tokenEstudios), tokenEstudios)
+            End If
             If export_hosting_tarea IsNot Nothing AndAlso Not export_hosting_tarea.IsCompleted Then Return
             If cts IsNot Nothing Then cts.Dispose()
             Dim solicitud As New CancellationTokenSource()
@@ -3937,6 +4060,7 @@ intenta_otravz:
             If cx_MySQL_local.State = ConnectionState.Open Then Return True
             cx_MySQL_local.ConnectionString = str_ConStr
             cx_MySQL_local.Open()
+            cadenaLocalEstudios = str_ConStr
             Return True
         Catch ex As Exception
 
@@ -3997,32 +4121,19 @@ intenta_otravz:
 
     End Function
 
-    Public Function Delete_localAsync(ByVal Cadena As String) As Boolean
-
-        Dim cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_localAsync)
-        Dim ciclo As Integer = 0
+    Private Sub LimpiarReplicaProcesada(ByVal conexion As MySqlConnector.MySqlConnection, ByVal tablas As String,
+                                       Optional ByVal excluir As Boolean = False)
+        Dim sql As String = "DELETE FROM his_replica WHERE sinc = 0 AND tabla_afectada " &
+                            If(excluir, "NOT IN (", "IN (") & tablas & ")"
         Try
-intenta_otravz:
-            If cx_MySQL_localAsync.State = ConnectionState.Closed Then cx_MySQL_localAsync.Open()
-
-            cmm_Comando.ExecuteNonQuery()
+            If conexion.State = ConnectionState.Closed Then conexion.Open()
+            Using comando As New MySqlConnector.MySqlCommand(sql, conexion)
+                comando.ExecuteNonQuery()
+            End Using
         Catch ex As Exception
-            If cx_MySQL_localAsync.State = ConnectionState.Closed Then
-                ciclo = ciclo + 1
-                If ciclo = 3 Then
-                    AgregarLog(500, ex.Message & ". Error al eliminar registro: " & Cadena)
-                    Exit Try
-                End If
-                GoTo intenta_otravz
-            Else
-                AgregarLog(500, ex.Message & ". Error al eliminar registro: " & Cadena)
-                Return False
-            End If
+            AgregarLog(500, "Error al limpiar his_replica. " & ex.Message)
         End Try
-
-        Return True
-
-    End Function
+    End Sub
 
     Public Function Update_localAsync(ByVal NomTabla As String, ByVal ValorSET As String, ByVal CampoCond As String, ByVal ValorFiltro As String) As Boolean
 
@@ -4355,6 +4466,7 @@ intenta_otravz:
         Me.TimerCamas.Stop()
         Me.TimerEnlace.Enabled = False
         Me.DetenerProcesoSP()
+        cancelarCargaEstudios.Cancel()
         Application.ExitThread()
 
     End Sub
@@ -5431,10 +5543,6 @@ no_insertar:
                         System.IO.Directory.CreateDirectory(RutaTemporal)
                         ArchivoTemporal = System.IO.Path.Combine(RutaTemporal, Guid.NewGuid().ToString("N") & ".tmp")
 
-                        '-- Datos FTP remoto (histomedic.mx) --
-                        Dim FTP_Remoto_Host As String = "ftp://histomedic.mx"
-                        Dim FTP_Remoto_Usuario As String = "ftp_admin@histomedic.mx"
-                        Dim FTP_Remoto_Password As String = "Jhytmd2cKb*5"
                         Dim FTP_Remoto_Ruta As String = FTP_Remoto_Host & "/portal.histomedic.mx/Assets/files/servicios/" & nombreEnUrl
 
                         Try
@@ -5587,10 +5695,6 @@ no_insertar:
                         Catch ex As Exception
                         End Try
 
-                        '-- Datos FTP remoto (histomedic.mx) --
-                        Dim FTP_Remoto_Host As String = "ftp://histomedic.mx"
-                        Dim FTP_Remoto_Usuario As String = "ftp_admin@histomedic.mx"
-                        Dim FTP_Remoto_Password As String = "Jhytmd2cKb*5"
                         Dim FTP_Remoto_Ruta As String = FTP_Remoto_Host & "/portal.histomedic.mx/Assets/files/activofijo/" & NombreFotoActivoFijo
 
                         Try

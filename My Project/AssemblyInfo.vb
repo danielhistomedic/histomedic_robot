@@ -33,7 +33,7 @@ Imports System.Runtime.InteropServices
 ' mediante el asterisco ('*'), como se muestra a continuación:
 ' <Assembly: AssemblyVersion("1.0.*")> 
 
-<Assembly: AssemblyVersion("2.3.1.284")> 
-<Assembly: AssemblyFileVersion("2.3.1.284")> 
+<Assembly: AssemblyVersion("2.3.1.286")> 
+<Assembly: AssemblyFileVersion("2.3.1.286")> 
 
 <Assembly: NeutralResourcesLanguageAttribute("")> 

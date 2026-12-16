@@ -51,8 +51,11 @@ Public Class frmInterface
     Private cargaEstudiosTarea As Task
     Private cadenaLocalEstudios As String = ""
 
-    ' Los comandos y el cierre de canales centrales usan el mismo bloqueo.
+    ' El coordinador toma un solo canal a la vez. Las operaciones nunca toman el bloqueo global.
     Private ReadOnly bloqueoConexionCentral As New Object()
+    Private ReadOnly bloqueoCirugias As New Object()
+    ' Un alta local ya realizada no debe repetirse si falta el acuse de paciente en esta sesión.
+    Private ReadOnly pacientesPorVincular As New Dictionary(Of Integer, Integer)()
     Private ReadOnly bloqueoProcesoSP As New Object()
     Private limiteRegistrosExportacion As Integer = 2000
     Private ReadOnly ultimoIdDescargaPortal As New Dictionary(Of String, Long)(StringComparer.OrdinalIgnoreCase)
@@ -149,13 +152,23 @@ Public Class frmInterface
         Return False
     End Function
 
-    ' Acceso protegido por bloqueoConexionCentral. Una operación correcta cancela la prueba pendiente.
-    Private ReadOnly actividadCentral As New Dictionary(Of MySqlConnector.MySqlConnection, DateTime)
-    Private ReadOnly pruebasPendientes As New Dictionary(Of MySqlConnector.MySqlConnection, Object)
+    Private ReadOnly bloqueoPrincipal As New Object()
+    Private ReadOnly bloqueoGeneral As New Object()
+    Private ReadOnly bloqueoAlmacen As New Object()
+    Private ReadOnly bloqueoAdmin As New Object()
+
+    Private Function BloqueoCanal(canal As MySqlConnector.MySqlConnection) As Object
+        If canal Is cx_MySQL_CentralAsyncALM Then Return bloqueoAlmacen
+        If canal Is cx_MySQL_CentralAsync Then Return bloqueoGeneral
+        If canal Is cx_MySQL_Admin Then Return bloqueoAdmin
+        Return bloqueoPrincipal
+    End Function
+    Private ReadOnly actividadCentral As New System.Collections.Concurrent.ConcurrentDictionary(Of MySqlConnector.MySqlConnection, DateTime)
+    Private ReadOnly pruebasPendientes As New System.Collections.Concurrent.ConcurrentDictionary(Of MySqlConnector.MySqlConnection, Object)
 
     Private Sub RegistrarActividadCentral(canal As MySqlConnector.MySqlConnection)
         actividadCentral(canal) = DateTime.UtcNow
-        pruebasPendientes.Remove(canal)
+        pruebasPendientes.TryRemove(canal, Nothing)
     End Sub
 
     Private Sub RegistrarErrorCentral(ByVal fallo As Exception, ByVal canal As MySqlConnector.MySqlConnection, ByVal operacion As String,
@@ -174,13 +187,10 @@ Public Class frmInterface
 
         If Not confirmacion AndAlso mysql IsNot Nothing AndAlso mysql.Number = -1 AndAlso CentralDisponible AndAlso
            canal IsNot Nothing AndAlso canal.State = ConnectionState.Open AndAlso canal IsNot cx_MySQL_Admin Then
-            SyncLock bloqueoConexionCentral
-                If Not pruebasPendientes.ContainsKey(canal) Then
-                    Dim marca As New Object()
-                    pruebasPendientes.Add(canal, marca)
-                    Dim pendiente As Task = ConfirmarCanalAsync(canal, marca)
-                End If
-            End SyncLock
+            Dim marca As New Object()
+            If pruebasPendientes.TryAdd(canal, marca) Then
+                Dim pendiente As Task = ConfirmarCanalAsync(canal, marca)
+            End If
         ElseIf confirmacion OrElse EsFalloDeTransporte(fallo, canal) Then
             NotificarDesconexionCentral()
         End If
@@ -189,13 +199,16 @@ Public Class frmInterface
     Private Async Function ConfirmarCanalAsync(canal As MySqlConnector.MySqlConnection, marca As Object) As Task
         ' Esperar fuera del bloqueo. La confirmación solo ejecuta SELECT 1.
         Await Task.Delay(3000).ConfigureAwait(False)
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(canal)
             Dim actual As Object = Nothing
             If Not pruebasPendientes.TryGetValue(canal, actual) OrElse actual IsNot marca Then Return
-            pruebasPendientes.Remove(canal)
-            If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse
-               Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 Then Return
-            ProbarCanalCentral(canal, True)
+            Try
+                If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse
+                   Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 Then Return
+                ProbarCanalCentral(canal, True)
+            Finally
+                pruebasPendientes.TryRemove(canal, actual)
+            End Try
         End SyncLock
     End Function
 
@@ -230,31 +243,40 @@ Public Class frmInterface
     End Sub
 
     Public Function DetectarEstadoConexionCentral() As Boolean
-        SyncLock bloqueoConexionCentral
-            For Each canal As MySqlConnector.MySqlConnection In New MySqlConnector.MySqlConnection() {cx_MySQL_Central, cx_MySQL_CentralAsync, cx_MySQL_CentralAsyncALM}
+        For Each canal In New MySqlConnector.MySqlConnection() {cx_MySQL_Central, cx_MySQL_CentralAsync, cx_MySQL_CentralAsyncALM}
+            Dim bloqueo = BloqueoCanal(canal)
+            ' Un canal ocupado se comprueba al terminar su operación.
+            If Not Monitor.TryEnter(bloqueo) Then Continue For
+            Try
+                If Not CentralDisponible Then Return False
                 Dim ultima As DateTime
                 If canal IsNot Nothing AndAlso canal.State = ConnectionState.Open Then
                     If pruebasPendientes.ContainsKey(canal) Then Continue For
                     If actividadCentral.TryGetValue(canal, ultima) AndAlso ultima > DateTime.UtcNow.AddSeconds(-60) Then Continue For
                 End If
                 If Not ProbarCanalCentral(canal, False) Then Return False
-            Next
-            Return True
-        End SyncLock
+            Finally
+                Monitor.Exit(bloqueo)
+            End Try
+        Next
+        Return True
     End Function
 
     Private Sub CerrarConexionesCentrales()
         SyncLock bloqueoConexionCentral
-            pruebasPendientes.Clear()
-            actividadCentral.Clear()
-            For Each canal As MySqlConnector.MySqlConnection In New MySqlConnector.MySqlConnection() {cx_MySQL_Central, cx_MySQL_CentralAsync, cx_MySQL_CentralAsyncALM, cx_MySQL_Admin}
+            Interlocked.Exchange(estadoConexionCentral, 0)
+            For Each canal In New MySqlConnector.MySqlConnection() {cx_MySQL_Central, cx_MySQL_CentralAsync, cx_MySQL_CentralAsyncALM, cx_MySQL_Admin}
                 If canal Is Nothing Then Continue For
-                Try
-                    canal.Close()
-                    MySqlConnector.MySqlConnection.ClearPool(canal)
-                Catch ex As Exception
-                    LogEventos.Escribir("[Central] No se pudo liberar un canal: " & ex.GetType().Name)
-                End Try
+                SyncLock BloqueoCanal(canal)
+                    pruebasPendientes.TryRemove(canal, Nothing)
+                    actividadCentral.TryRemove(canal, Nothing)
+                    Try
+                        canal.Close()
+                        MySqlConnector.MySqlConnection.ClearPool(canal)
+                    Catch ex As Exception
+                        LogEventos.Escribir("[Central] No se pudo liberar un canal: " & ex.GetType().Name)
+                    End Try
+                End SyncLock
             Next
         End SyncLock
     End Sub
@@ -532,16 +554,15 @@ Public Class frmInterface
         Volatile.Write(limiteRegistrosExportacion, limite)
     End Sub
 
-    Private Sub ExportarDataToHostingSP_Load(token As CancellationToken)
-
+    Private Sub ExportarDataToHostingSP_Load(token As CancellationToken, exportar As Action)
         While Not token.IsCancellationRequested
-            If CentralDisponible AndAlso Interlocked.CompareExchange(robotActivo, 0, 0) = 1 Then
-                Me.ExportarDataToHostingSP()
-                If Not token.IsCancellationRequested AndAlso CentralDisponible Then Me.ExportarDataToHostingSP_Almacen()
-            End If
+            Try
+                If CentralDisponible AndAlso Interlocked.CompareExchange(robotActivo, 0, 0) = 1 Then exportar()
+            Catch ex As Exception
+                LogEventos.Escribir("Exportación " & exportar.Method.Name & ": " & ex.GetType().Name)
+            End Try
             token.WaitHandle.WaitOne(1000)
         End While
-
     End Sub
 
     Private Sub EjecutarCargaEstudios(ByVal cadenaLocal As String, ByVal token As CancellationToken)
@@ -690,7 +711,7 @@ Public Class frmInterface
     ''' <remarks></remarks>
     Private Sub ExportarDataToHostingSP()
 
-        If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (cts IsNot Nothing AndAlso cts.IsCancellationRequested) Then Return
+        If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_CentralAsync) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (cts IsNot Nothing AndAlso cts.IsCancellationRequested) Then Return
         Try
 
             Dim limittext As String = Volatile.Read(limiteRegistrosExportacion).ToString(System.Globalization.CultureInfo.InvariantCulture)
@@ -740,7 +761,7 @@ Public Class frmInterface
 
             For i As Integer = 0 To tb_his_replica_local.Rows.Count - 1
 
-                If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (cts IsNot Nothing AndAlso cts.IsCancellationRequested) Then Return
+                If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_CentralAsync) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (cts IsNot Nothing AndAlso cts.IsCancellationRequested) Then Return
 
                 Dim table_name As String = tb_his_replica_local.Rows(i).Item("tabla_afectada").ToString
 
@@ -936,7 +957,7 @@ Public Class frmInterface
 
     Private Sub ExportarDataToHostingSP_Almacen()
 
-        If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (cts IsNot Nothing AndAlso cts.IsCancellationRequested) Then Return
+        If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_CentralAsyncALM) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (cts IsNot Nothing AndAlso cts.IsCancellationRequested) Then Return
         Try
 
             Dim limittext As String = Volatile.Read(limiteRegistrosExportacion).ToString(System.Globalization.CultureInfo.InvariantCulture)
@@ -984,7 +1005,7 @@ Public Class frmInterface
             Dim set_value_row As String = ""
 
             For i As Integer = 0 To tb_his_replica_local.Rows.Count - 1
-                If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (cts IsNot Nothing AndAlso cts.IsCancellationRequested) Then Return
+                If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_CentralAsyncALM) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (cts IsNot Nothing AndAlso cts.IsCancellationRequested) Then Return
 
 
                 Dim table_name As String = tb_his_replica_local.Rows(i).Item("tabla_afectada").ToString
@@ -1497,7 +1518,7 @@ Public Class frmInterface
 
 
     Private Sub ExportarDataToHostingTablasEnlace()
-        If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
+        If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_Central) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
 
         Try
 
@@ -1538,7 +1559,7 @@ Public Class frmInterface
             Dim set_value_row As String = ""
 
             For i As Integer = 0 To tb_his_replica_local.Rows.Count - 1
-                If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
+                If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_Central) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
 
 
                 Dim table_name As String = tb_his_replica_local.Rows(i).Item("tabla_afectada").ToString
@@ -1703,7 +1724,7 @@ Public Class frmInterface
     End Sub
 
     Private Sub ExportarDataToHostingTablasEstudios()
-        If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
+        If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_Central) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
 
         Try
 
@@ -1744,7 +1765,7 @@ Public Class frmInterface
             Dim set_value_row As String = ""
 
             For i As Integer = 0 To tb_his_replica_local.Rows.Count - 1
-                If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
+                If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_Central) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
 
 
                 Dim table_name As String = tb_his_replica_local.Rows(i).Item("tabla_afectada").ToString
@@ -1903,7 +1924,7 @@ Public Class frmInterface
     End Sub
 
     Private Sub ExportarDataToHostingExpediente()
-        If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
+        If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_Central) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
 
         Try
 
@@ -1944,7 +1965,7 @@ Public Class frmInterface
             Dim set_value_row As String = ""
 
             For i As Integer = 0 To tb_his_replica_local.Rows.Count - 1
-                If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
+                If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_Central) OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
 
 
                 Dim table_name As String = tb_his_replica_local.Rows(i).Item("tabla_afectada").ToString
@@ -2730,8 +2751,9 @@ Public Class frmInterface
         Dim cmdtext As String
         cmdtext = "UPDATE " & Tabla & " set " & Campo & "=?File where " & IdCampo & " = @id"
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Central)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_Central) Then Return False
             If cx_MySQL_Central.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -2833,7 +2855,11 @@ Public Class frmInterface
             If cts IsNot Nothing Then cts.Dispose()
             Dim solicitud As New CancellationTokenSource()
             cts = solicitud
-            export_hosting_tarea = Task.Run(Sub() ExportarDataToHostingSP_Load(solicitud.Token), solicitud.Token)
+            ' Mantener una sola barrera de cancelación y cierre para ambas tareas.
+            Dim token = solicitud.Token
+            export_hosting_tarea = Task.WhenAll(
+                Task.Run(Sub() ExportarDataToHostingSP_Load(token, AddressOf ExportarDataToHostingSP), token),
+                Task.Run(Sub() ExportarDataToHostingSP_Load(token, AddressOf ExportarDataToHostingSP_Almacen), token))
         End SyncLock
 
     End Sub
@@ -3023,19 +3049,10 @@ Public Class frmInterface
 
         Me.ProgressBarX1.Minimum = 0
         Me.ProgressBarX1.Maximum = ssf_cirugiascontrol_central.Rows.Count
-        Dim IdPlataforma As Integer = 0
-
         For i As Integer = 0 To ssf_cirugiascontrol_central.Rows.Count - 1
-
-            '== Obtenemos el id de cliente de plataforma == ==
-            IdPlataforma = ssf_cirugiascontrol_central.Rows(i).Item("Id").ToString
-
-            If Me.GuardarCx(ssf_cirugiascontrol_central, i) Then
-                '== Actualiza bandera de platafroma para terminar actualizaciÓn == ==
-                Me.Update_Central("Update ssf_cirugiascontrol set " & _
-                                  "sinc = 1 " & _
-                                  "where " & _
-                                  "Id = '" & IdPlataforma & "'")
+            If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_Central) Then Exit For
+            If Not GuardarCx(ssf_cirugiascontrol_central, i) Then
+                AgregarLog(100, "Cirugía pendiente de confirmar, solicitud " & ssf_cirugiascontrol_central.Rows(i)("Id").ToString())
             End If
 
             Me.ProgressBarX1.Value = Me.ProgressBarX1.Value + 1
@@ -3153,205 +3170,128 @@ Public Class frmInterface
     End Function
 
     Public Function GuardarCx(tbcx_central As DataTable, row_i As Integer) As Boolean
-
-
+        Dim id As Integer, paciente As Integer
+        If Not ConfirmarCirugia(tbcx_central, row_i, id, paciente) Then Return False
+        Dim medico = tbcx_central.Rows(row_i)("doctor_id").ToString()
         Try
-
-            Dim paciente_id As Integer = 0
-            If tbcx_central.Rows(row_i).Item("paciente_id").ToString <> "" Then
-                paciente_id = tbcx_central.Rows(row_i).Item("paciente_id").ToString
-            End If
-
-            If paciente_id = 0 Then
-                If Not setPaciente(tbcx_central, row_i, paciente_id) Then
-                    Return False
-                End If
-            End If
-
-            Dim CvePaciente As String = ""
-            CvePaciente = getCvePaciente(paciente_id)
-
-            If CvePaciente = "" Then
-                Return False
-            End If
-
-            Dim FechaCx_Str As String = ""
-            Dim OrdenInt As Integer = 0
-
-            Dim EstatusCx As String = ""
-
-            Try
-                OrdenInt = 0
-                FechaCx_Str = Format(CDate(tbcx_central.Rows(row_i).Item("fecha_cirugia").ToString), "yyyy-MM-dd") & " " & tbcx_central.Rows(row_i).Item("fecha_cirugia_hora_ini").ToString & ""
-                FechaCx_Str = "'" & Format(CDate(tbcx_central.Rows(row_i).Item("fecha_cirugia").ToString), "yyyy-MM-dd") & " " & tbcx_central.Rows(row_i).Item("fecha_cirugia_hora_ini").ToString & "'"
-
-                EstatusCx = "PROGRAMADA"
-            Catch ex As Exception
-                OrdenInt = 1
-                FechaCx_Str = "Null"
-                EstatusCx = "PENDIENTE"
-                Return False
-            End Try
-
-            Dim id_cirugia_local As Integer
-            id_cirugia_local = tbcx_central.Rows(row_i).Item("id_cirugia_local").ToString
-
-            'If id_cirugia_local = 0 Then
-            '    If Me.ValidaAgendaCirugias(tbcx_central.Rows(row_i).Item("quirofano_id").ToString, FechaCx, tbcx_central.Rows(row_i).Item("duracion_cirugia").ToString, 0) Then
-            '        Return False
-            '    End If
-            'End If
-
-            Dim CveMedicoAdscrito As String = ""
-            CveMedicoAdscrito = tbcx_central.Rows(row_i).Item("doctor_id").ToString
-
-
-            'cClasificacionIngreso
-            Dim ClasifIngreso As String
-            ClasifIngreso = "CIRUGÍA"
-
-            Dim iDiasEstancia As Integer
-            Try
-                iDiasEstancia = 1
-            Catch ex As Exception
-                iDiasEstancia = 0
-            End Try
-
-            Dim especialidad As String = ""
-            especialidad = Me.getEspecialidadMedico(CveMedicoAdscrito)
-
-            Dim IdCirugia As Integer = 0
-
-            If id_cirugia_local > 0 Then
-                IdCirugia = tbcx_central.Rows(row_i).Item("id_cirugia_local").ToString
-                GoTo no_insertar_cx
-            End If
-
-            If Insert_local("tb_cirugiascontrol", _
-                                       "clues = '" & tbcx_central.Rows(row_i).Item("clues").ToString & "', " & _
-                                       "fchregistro=current_timestamp, " & _
-                                       "ccvepaciente='" & CvePaciente & "', " & _
-                                       "clasificacion='CIRUGÍA', " & _
-                                       "icvequirofano='" & tbcx_central.Rows(row_i).Item("quirofano_id").ToString & "', " & _
-                                       "duracion='" & tbcx_central.Rows(row_i).Item("duracion_cirugia").ToString & "', " & _
-                                       "ccvemedico='" & tbcx_central.Rows(row_i).Item("ccveusuario").ToString & "', " & _
-                                       "cdscareaafectada='" & especialidad & "', " & _
-                                       "Id_Recepcion = '0', " & _
-                                       "IdDestino='1', " & _
-                                       "destino_especifique='HOSPITALIZACION', " & _
-                                       "IdProcedencia = '2', " & _
-                                       "cEstatus='" & EstatusCx & "', " & _
-                                       "iOrdenInternProgCx = '" & OrdenInt & "', " & _
-                                       "cClasificacionIngreso='" & ClasifIngreso & "', " & _
-                                       "fchCirugia = " & FechaCx_Str & ", " & _
-                                       "ccvemedicoInterviene='" & CveMedicoAdscrito & "', " & _
-                                       "icvediagnostico='', " & _
-                                       "cDxAmpliado = '', " & _
-                                       "boolTipoD='', " & _
-                                       "cTipoIntervencion='" & tbcx_central.Rows(row_i).Item("cirugia").ToString & "', " & _
-                                       "ccvematerial ='', " & _
-                                       "iOI_Costo = '0', " & _
-                                       "ccveanterior ='', " & _
-                                       "icveprocedimiento='', " & _
-                                       "boolProgramado='SI', " & _
-                                       "cClasificacion='CIRUGIA ELECTIVA', " & _
-                                       "cOI_ReqHosp='SI', " & _
-                                       "iDiasEstancia = '" & iDiasEstancia & "', " & _
-                                       "cdscservicioIngresa = 'HOSPITALIZACION', " & _
-                                       "cRequerimientos = '" & tbcx_central.Rows(row_i).Item("requerimientos_especiales").ToString & "', " & _
-                                       "cRequerimientosAdicionales = '" & tbcx_central.Rows(row_i).Item("requerimientos_especiales").ToString & "', " & _
-                                       "cOI_PresnetarseEn = 'ADMISION HOSPITALARIA', " & _
-                                       "email_confirma = '" & Me.getPacienteEmail(paciente_id) & "', " & _
-                                       "cIndicacionesPaciente = '" & tbcx_central.Rows(row_i).Item("indicaciones_paciente").ToString & "', " & _
-                                       "cIndicacionesEnfermeria = '" & tbcx_central.Rows(row_i).Item("indicaciones_enfermeria").ToString & "', " & _
-                                       "cOI_DonacionSangre = '', " & _
-                                       "iOI_NumDonadores = '0', " & _
-                                       "iNueva = 1") Then
-
-
-no_insertar_cx:
-
-
-                Dim tb_temp_cx As DataTable
-                If IdCirugia = 0 Then
-                    tb_temp_cx = tb_Recordset_MySQL_local("SELECT Id FROM tb_cirugiascontrol where " & _
-                                      "ccvepaciente='" & CvePaciente & "' and " & _
-                                      "ccvemedico='" & tbcx_central.Rows(row_i).Item("ccveusuario").ToString & "' " & _
-                                      "order by id desc")
-                    IdCirugia = tb_temp_cx.Rows(0).Item(0).ToString
-                End If
-
-
-                '== actualiza el id de ciorugia para no volverlo a regsitrar ===  ===  ===  ===  === 
-                If id_cirugia_local = 0 Then
-                    Update_Central("ssf_cirugiascontrol", _
-                                   "id_cirugia_local = '" & IdCirugia & "'", _
-                                   "Id", tbcx_central.Rows(row_i).Item("Id").ToString)
-                End If
-
-                '  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  === 
-
-                If IdCirugia = 0 Then
-                    If Insert_local("tb_citasingresos", _
-                                 "clues = '" & Me.CLUES & "', " & _
-                                 "Id_tb_cirugiascontrol = '" & IdCirugia & "', " & _
-                                 "ccvepaciente='" & CvePaciente & "', " & _
-                                 "ccvemedico='" & CveMedicoAdscrito & "', " & _
-                                 "cdscareaafectada='HOSPITALIZACION', " & _
-                                 "fchCita = " & FechaCx_Str & ", " & _
-                                 "cEstatus='PROGRAMADA', " & _
-                                 "iEstatus = 0, " & _
-                                 "cMotivo='" & tbcx_central.Rows(row_i).Item("cirugia").ToString & "', " & _
-                                 "cdscServicioSolicita='" & especialidad & "', " & _
-                                 "clasificacion='" & ClasifIngreso & "', " & _
-                                 "fchregistro=current_timestamp, " & _
-                                 "ccvemedicoreg='" & tbcx_central.Rows(row_i).Item("ccveusuario").ToString & "'") Then
-
-                    End If
-                Else
-
-                    Dim tb_temp_cx_svs As DataTable
-                    tb_temp_cx_svs = tb_Recordset_MySQL_local("Select Id_tb_cirugiascontrol from tb_citasingresos where Id_tb_cirugiascontrol = '" & IdCirugia & "'")
-                    If tb_temp_cx_svs.Rows.Count = 0 Then
-                        If Insert_local("tb_citasingresos", _
-                                  "clues = '" & Me.CLUES & "', " & _
-                                  "Id_tb_cirugiascontrol = '" & IdCirugia & "', " & _
-                                  "ccvepaciente='" & CvePaciente & "', " & _
-                                  "ccvemedico='" & CveMedicoAdscrito & "', " & _
-                                  "cdscareaafectada='HOSPITALIZACION', " & _
-                                  "fchCita = " & FechaCx_Str & ", " & _
-                                  "cEstatus='PROGRAMADA', " & _
-                                  "iEstatus = 0, " & _
-                                  "cMotivo='" & tbcx_central.Rows(row_i).Item("cirugia").ToString & "', " & _
-                                  "cdscServicioSolicita='" & especialidad & "', " & _
-                                  "clasificacion='" & ClasifIngreso & "', " & _
-                                  "fchregistro=current_timestamp, " & _
-                                  "ccvemedicoreg='" & CveMedicoAdscrito & "'") Then
-
-                        End If
-                    End If
-                End If
-
-                Try
-                    EnviarWhatsApp(IdCirugia)
-                Catch ex As Exception
-                End Try
-
-                Try
-                    Me.EnviarMail(IdCirugia, Me.getPacienteEmail(paciente_id), getPacienteNombreCompleto(paciente_id), CveMedicoAdscrito)
-                Catch ex As Exception
-                End Try
-
-                Return True
-
-            End If
-
-            Return True
-
+            EnviarWhatsApp(id)
         Catch ex As Exception
-            Return False
+            LogEventos.Escribir("Aviso de cirugía: " & ex.GetType().Name)
         End Try
+        Try
+            Me.EnviarMail(id, getPacienteEmail(paciente), getPacienteNombreCompleto(paciente), medico)
+        Catch ex As Exception
+            LogEventos.Escribir("Correo de cirugía: " & ex.GetType().Name)
+        End Try
+        Return True
+    End Function
 
+    Private Function ConfirmarCirugia(tbcx_central As DataTable, row_i As Integer, ByRef id As Integer, ByRef paciente As Integer) As Boolean
+        SyncLock bloqueoCirugias
+            Try
+                Dim fila = tbcx_central.Rows(row_i)
+                Dim solicitud As Integer = Convert.ToInt32(fila("Id"))
+                If solicitud <= 0 OrElse Not String.Equals(Me.CLUES, fila("clues").ToString(), StringComparison.OrdinalIgnoreCase) Then Return False
+                If Not CentralDisponible OrElse pruebasPendientes.ContainsKey(cx_MySQL_Central) Then Return False
+                If Not fila.IsNull("paciente_id") AndAlso Not String.IsNullOrWhiteSpace(fila("paciente_id").ToString()) AndAlso
+                   Not Integer.TryParse(fila("paciente_id").ToString(), paciente) Then Return False
+                If paciente <= 0 Then
+                    If Not setPaciente(tbcx_central, row_i, paciente) OrElse paciente <= 0 Then Return False
+                End If
+                Dim clavePaciente = getCvePaciente(paciente)
+                Dim medico = fila("doctor_id").ToString()
+                Dim usuario = fila("ccveusuario").ToString()
+                Dim intervencion = fila("cirugia").ToString()
+                If String.IsNullOrWhiteSpace(clavePaciente) OrElse String.IsNullOrWhiteSpace(medico) OrElse
+                   String.IsNullOrWhiteSpace(intervencion) OrElse fila.IsNull("fecha_cirugia") OrElse fila.IsNull("fecha_cirugia_hora_ini") Then Return False
+                Dim fecha = CDate(fila("fecha_cirugia")).Date.Add(TimeSpan.Parse(fila("fecha_cirugia_hora_ini").ToString()))
+                Dim especialidad = getEspecialidadMedico(medico)
+                Dim idLocal As Integer = If(fila.IsNull("id_cirugia_local"), 0, Convert.ToInt32(fila("id_cirugia_local")))
+                Dim datos As New Dictionary(Of String, Object) From {
+                    {"@unidad", Me.CLUES}, {"@paciente", clavePaciente}, {"@fecha", fecha},
+                    {"@medico", medico}, {"@usuario", usuario}, {"@cirugia", intervencion}, {"@area", especialidad}}
+                id = BuscarCirugiaLocal(datos, idLocal)
+                If id < 0 Then Return False
+                If id = 0 Then
+                    ' La lectura fue correcta y no hay otra cirugía del paciente en ese horario.
+                    datos.Add("@sala", fila("quirofano_id"))
+                    datos.Add("@duracion", fila("duracion_cirugia"))
+                    datos.Add("@requisitos", fila("requerimientos_especiales").ToString())
+                    datos.Add("@email", getPacienteEmail(paciente))
+                    datos.Add("@indicaciones", fila("indicaciones_paciente").ToString())
+                    datos.Add("@enfermeria", fila("indicaciones_enfermeria").ToString())
+                    Dim alta As String = "INSERT INTO tb_cirugiascontrol (clues,fchregistro,ccvepaciente,clasificacion,icvequirofano,duracion," &
+                        "ccvemedico,cdscareaafectada,Id_Recepcion,IdDestino,destino_especifique,IdProcedencia,cEstatus,iOrdenInternProgCx," &
+                        "cClasificacionIngreso,fchCirugia,ccvemedicoInterviene,icvediagnostico,cDxAmpliado,boolTipoD,cTipoIntervencion," &
+                        "ccvematerial,iOI_Costo,ccveanterior,icveprocedimiento,boolProgramado,cClasificacion,cOI_ReqHosp,iDiasEstancia," &
+                        "cdscservicioIngresa,cRequerimientos,cRequerimientosAdicionales,cOI_PresnetarseEn,email_confirma,cIndicacionesPaciente," &
+                        "cIndicacionesEnfermeria,cOI_DonacionSangre,iOI_NumDonadores,iNueva) " &
+                        "SELECT @unidad,CURRENT_TIMESTAMP,@paciente,'CIRUGÍA',@sala,@duracion,@usuario,@area,0,1,'HOSPITALIZACION',2," &
+                        "'PROGRAMADA',0,'CIRUGÍA',@fecha,@medico,'','','',@cirugia,'',0,'','','SI','CIRUGIA ELECTIVA','SI',1," &
+                        "'HOSPITALIZACION',@requisitos,@requisitos,'ADMISION HOSPITALARIA',@email,@indicaciones,@enfermeria,'',0,1 " &
+                        "FROM (SELECT 1) origen LEFT JOIN tb_cirugiascontrol c ON c.clues=@unidad AND c.ccvepaciente=@paciente " &
+                        "AND c.fchCirugia=@fecha WHERE c.Id IS NULL"
+                    If Not Update_local(alta, datos) Then Return False
+                    id = BuscarCirugiaLocal(datos, 0)
+                    If id <= 0 Then Return False
+                End If
+
+                ' No atribuir a otra solicitud una cirugía ya enlazada. Verificar el vínculo antes de crear la cita.
+                Dim enlace As New Dictionary(Of String, Object) From {{"@id", id}, {"@solicitud", solicitud}, {"@unidad", Me.CLUES}}
+                If idLocal = 0 Then
+                    If Not Update_Central("UPDATE ssf_cirugiascontrol s LEFT JOIN ssf_cirugiascontrol otra ON otra.id_cirugia_local=@id " &
+                        "AND otra.Id<>s.Id AND otra.clues=s.clues SET s.id_cirugia_local=@id WHERE s.Id=@solicitud AND s.clues=@unidad " &
+                        "AND s.sinc=0 AND COALESCE(s.id_cirugia_local,0)=0 AND otra.Id IS NULL", enlace) Then Return False
+                End If
+                Using vinculo = tb_Recordset_MySQL_Central("SELECT Id FROM ssf_cirugiascontrol WHERE clues=@unidad AND id_cirugia_local=@id LIMIT 2", enlace)
+                    If vinculo Is Nothing OrElse vinculo.Rows.Count <> 1 OrElse Convert.ToInt32(vinculo.Rows(0)(0)) <> solicitud Then Return False
+                End Using
+
+                datos.Add("@id", id)
+                Dim completa As Boolean
+                Using cita = tb_Recordset_MySQL_local("SELECT ccvepaciente FROM tb_citasingresos WHERE Id_tb_cirugiascontrol=@clave LIMIT 2", id, completa)
+                    If Not completa OrElse cita.Rows.Count > 1 Then Return False
+                    If cita.Rows.Count = 0 Then
+                        If Not Update_local("INSERT INTO tb_citasingresos (clues,Id_tb_cirugiascontrol,ccvepaciente,ccvemedico,cdscareaafectada," &
+                            "fchCita,cEstatus,iEstatus,cMotivo,cdscServicioSolicita,clasificacion,fchregistro,ccvemedicoreg) " &
+                            "SELECT @unidad,@id,@paciente,@medico,'HOSPITALIZACION',@fecha,'PROGRAMADA',0,@cirugia,@area,'CIRUGÍA',CURRENT_TIMESTAMP,@medico " &
+                            "FROM (SELECT 1) origen LEFT JOIN tb_citasingresos c ON c.Id_tb_cirugiascontrol=@id WHERE c.id IS NULL", datos) Then Return False
+                    ElseIf cita.Rows(0)(0).ToString() <> clavePaciente Then
+                        Return False
+                    End If
+                End Using
+                enlace.Add("@fecha", fecha)
+                enlace.Add("@medico", medico)
+                enlace.Add("@cirugia", intervencion)
+                If Not Update_Central("UPDATE ssf_cirugiascontrol SET sinc=1 WHERE Id=@solicitud AND clues=@unidad AND id_cirugia_local=@id " &
+                    "AND sinc=0 AND TIMESTAMP(fecha_cirugia,fecha_cirugia_hora_ini)=@fecha AND doctor_id=@medico AND cirugia=@cirugia", enlace) Then Return False
+                Return True
+            Catch ex As Exception
+                AgregarLog(100, "Cirugía pendiente: " & ex.GetType().Name)
+                Return False
+            End Try
+        End SyncLock
+    End Function
+
+    ' -1 indica error o ambigüedad. Solo un cero autoriza un alta.
+    Private Function BuscarCirugiaLocal(datos As Dictionary(Of String, Object), idLocal As Integer) As Integer
+        Dim completa As Boolean
+        Dim filtro As String = "ccvepaciente=@paciente AND fchCirugia=@fecha"
+        If idLocal > 0 Then
+            datos("@vinculo") = idLocal
+            filtro = "Id=@vinculo AND ccvepaciente=@paciente"
+        End If
+        Using filas = tb_Recordset_MySQL_local("SELECT Id,ccvemedico,ccvemedicoInterviene,cTipoIntervencion FROM tb_cirugiascontrol " &
+                                              "WHERE clues=@unidad AND " & filtro & " LIMIT 2", datos, completa)
+            If Not completa Then Return -1
+            If filas.Rows.Count = 0 AndAlso idLocal = 0 Then Return 0
+            If filas.Rows.Count <> 1 Then Return -1
+            Dim fila = filas.Rows(0)
+            If idLocal = 0 AndAlso (fila("ccvemedico").ToString() <> datos("@usuario").ToString() OrElse
+                fila("ccvemedicoInterviene").ToString() <> datos("@medico").ToString() OrElse
+                fila("cTipoIntervencion").ToString() <> datos("@cirugia").ToString()) Then Return -1
+            Return Convert.ToInt32(fila("Id"))
+        End Using
     End Function
 
     '=== === === === === === === === === === === === === === === === 
@@ -3427,7 +3367,7 @@ no_insertar_cx:
     Public Function Insert_Admin(ByVal query As String) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Admin)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
             If cx_MySQL_Admin.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
@@ -3454,7 +3394,7 @@ no_insertar_cx:
 
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Admin)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
             If cx_MySQL_Admin.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
@@ -3486,7 +3426,7 @@ no_insertar_cx:
 
     Public Function tb_Recordset_MySQL_Admin(ByVal Comando As String) As Data.DataTable
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (Not CentralDisponible AndAlso Interlocked.CompareExchange(comprobacionCentralActiva, 0, 0) = 0) Then Return Nothing
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Admin)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (Not CentralDisponible AndAlso Interlocked.CompareExchange(comprobacionCentralActiva, 0, 0) = 0) Then Return Nothing
             If cx_MySQL_Admin.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
@@ -3513,7 +3453,7 @@ no_insertar_cx:
     Public Function Update_Admin(ByVal Cadena As String) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Admin)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
             If cx_MySQL_Admin.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
@@ -3542,7 +3482,7 @@ no_insertar_cx:
 
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Admin)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
             If cx_MySQL_Admin.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
@@ -3564,7 +3504,7 @@ no_insertar_cx:
 
     Public Function Test_MySQL_Admin(ByVal str_ConStr As String) As Boolean
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Admin)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
             Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
@@ -3594,8 +3534,9 @@ no_insertar_cx:
     Public Function Insert_CentralAsync(ByVal query As String) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsync)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsync) Then Return False
             If cx_MySQL_CentralAsync.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3621,8 +3562,9 @@ no_insertar_cx:
 
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsync)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsync) Then Return False
             If cx_MySQL_CentralAsync.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3653,8 +3595,9 @@ no_insertar_cx:
 
     Public Function tb_Recordset_MySQL_CentralAsync(ByVal Comando As String, Optional ByVal guidSistema As Object = Nothing) As Data.DataTable
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsync)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsync) Then Return Nothing
             If cx_MySQL_CentralAsync.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return Nothing
@@ -3681,8 +3624,9 @@ no_insertar_cx:
     Public Function Update_CentralAsync(ByVal Cadena As String, Optional ByVal parametros As Dictionary(Of String, Object) = Nothing) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsync)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsync) Then Return False
             If cx_MySQL_CentralAsync.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3717,8 +3661,9 @@ no_insertar_cx:
 
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsync)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsync) Then Return False
             If cx_MySQL_CentralAsync.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3739,7 +3684,7 @@ no_insertar_cx:
 
     Public Function Test_MySQL_CentralAsync(ByVal str_ConStr As String) As Boolean
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsync)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
             Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
@@ -3770,8 +3715,9 @@ no_insertar_cx:
         Dim cmdtext As String
         cmdtext = "UPDATE " & Tabla & " set " & Campo & "=?File where " & IdCampo & " = @id"
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsync)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsync) Then Return False
             If cx_MySQL_CentralAsync.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3797,8 +3743,9 @@ no_insertar_cx:
     Public Function Delete_CentralAsync(ByVal Cadena As String, Optional ByVal claveReplica As Object = Nothing) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsync)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsync) Then Return False
             If cx_MySQL_CentralAsync.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3824,8 +3771,9 @@ no_insertar_cx:
     Public Function Insert_CentralAsyncALM(ByVal query As String) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsyncALM)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsyncALM) Then Return False
             If cx_MySQL_CentralAsyncALM.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3851,8 +3799,9 @@ no_insertar_cx:
 
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsyncALM)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsyncALM) Then Return False
             If cx_MySQL_CentralAsyncALM.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3883,8 +3832,9 @@ no_insertar_cx:
 
     Public Function tb_Recordset_MySQL_CentralAsyncALM(ByVal Comando As String, Optional ByVal guidSistema As Object = Nothing) As Data.DataTable
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsyncALM)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsyncALM) Then Return Nothing
             If cx_MySQL_CentralAsyncALM.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return Nothing
@@ -3911,8 +3861,9 @@ no_insertar_cx:
     Public Function Update_CentralAsyncALM(ByVal Cadena As String, Optional ByVal parametros As Dictionary(Of String, Object) = Nothing) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsyncALM)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsyncALM) Then Return False
             If cx_MySQL_CentralAsyncALM.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3947,8 +3898,9 @@ no_insertar_cx:
 
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsyncALM)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsyncALM) Then Return False
             If cx_MySQL_CentralAsyncALM.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -3969,7 +3921,7 @@ no_insertar_cx:
 
     Public Function Test_MySQL_CentralAsyncALM(ByVal str_ConStr As String) As Boolean
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsyncALM)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
             Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
@@ -4000,8 +3952,9 @@ no_insertar_cx:
         Dim cmdtext As String
         cmdtext = "UPDATE " & Tabla & " set " & Campo & "=?File where " & IdCampo & " = @id"
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsyncALM)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsyncALM) Then Return False
             If cx_MySQL_CentralAsyncALM.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -4027,8 +3980,9 @@ no_insertar_cx:
     Public Function Delete_CentralAsyncALM(ByVal Cadena As String, Optional ByVal claveReplica As Object = Nothing) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_CentralAsyncALM)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_CentralAsyncALM) Then Return False
             If cx_MySQL_CentralAsyncALM.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -4054,8 +4008,9 @@ no_insertar_cx:
     Public Function Insert_Central(ByVal query As String) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Central)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_Central) Then Return False
             If cx_MySQL_Central.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -4081,8 +4036,9 @@ no_insertar_cx:
 
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Central)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_Central) Then Return False
             If cx_MySQL_Central.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -4126,8 +4082,9 @@ no_insertar_cx:
     Public Function tb_Recordset_MySQL_Central(ByVal Comando As String, Optional ByVal valorFiltro As Object = Nothing,
                                               Optional ByVal nombreParametro As String = "@guid", Optional descargaBinaria As Boolean = False) As Data.DataTable
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Central)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
+            If pruebasPendientes.ContainsKey(cx_MySQL_Central) Then Return Nothing
             If cx_MySQL_Central.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return Nothing
@@ -4155,8 +4112,9 @@ no_insertar_cx:
     Public Function Update_Central(ByVal Cadena As String, Optional ByVal parametros As Dictionary(Of String, Object) = Nothing) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Central)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_Central) Then Return False
             If cx_MySQL_Central.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -4191,8 +4149,9 @@ no_insertar_cx:
 
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Central)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_Central) Then Return False
             If cx_MySQL_Central.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -4213,7 +4172,7 @@ no_insertar_cx:
 
     Public Function Test_MySQL_Central(ByVal str_ConStr As String) As Boolean
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Central)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
             Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
@@ -4287,7 +4246,7 @@ intenta_otravz:
 
         Dim da_Adaptador As New MySqlConnector.MySqlDataAdapter
         Dim cmm_Comando As New MySqlConnector.MySqlCommand(Comando, cx_MySQL_local)
-        If claveServicio IsNot Nothing Then cmm_Comando.Parameters.AddWithValue("@clave", claveServicio)
+        AgregarParametrosConsultaCentral(cmm_Comando, claveServicio, "@clave")
         Dim dt_DataTable As New System.Data.DataTable
         da_Adaptador.SelectCommand = cmm_Comando
         Dim ciclo As Integer = 0
@@ -4316,8 +4275,9 @@ intenta_otravz:
     Public Function Delete_Central(ByVal Cadena As String, Optional ByVal claveReplica As Object = Nothing) As Boolean
 
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
-        SyncLock bloqueoConexionCentral
+        SyncLock BloqueoCanal(cx_MySQL_Central)
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return False
+            If pruebasPendientes.ContainsKey(cx_MySQL_Central) Then Return False
             If cx_MySQL_Central.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
                 Return False
@@ -5006,6 +4966,19 @@ intenta_otravz:
 
     End Function
 
+    Private Function VincularPacienteCirugia(fila As DataRow, paciente As Integer) As Boolean
+        Dim datos As New Dictionary(Of String, Object) From {{"@paciente", paciente}, {"@id", fila("Id")}, {"@unidad", Me.CLUES},
+            {"@nombre", fila("nombre")}, {"@paterno", fila("paterno")}, {"@materno", fila("materno")}, {"@nacimiento", fila("fecha_nacimiento")}}
+        Dim completa As Boolean
+        Using local = tb_Recordset_MySQL_local("SELECT icvepaciente FROM tb_paciente WHERE icvepaciente=@paciente AND clues=@unidad " &
+            "AND cnombre=TRIM(@nombre) AND cpriapellido=TRIM(@paterno) AND csegapellido=TRIM(COALESCE(@materno,'')) AND DATE(fchnac)=DATE(@nacimiento)", datos, completa)
+            If Not completa OrElse local.Rows.Count <> 1 Then Return False
+        End Using
+        Return Update_Central("UPDATE ssf_cirugiascontrol SET paciente_id_local=@paciente WHERE Id=@id AND clues=@unidad AND sinc=0 " &
+                              "AND COALESCE(paciente_id_local,0)=0 AND COALESCE(paciente_id,'') IN ('','0') " &
+                              "AND nombre <=> @nombre AND paterno <=> @paterno AND materno <=> @materno AND fecha_nacimiento <=> @nacimiento", datos)
+    End Function
+
     Private Function setPaciente(ByVal tbcx_central As DataTable, ByVal row_i As Integer, ByRef paciente_id As Integer) As Boolean
 
 
@@ -5016,13 +4989,25 @@ intenta_otravz:
 
             Dim tb_paciente As DataTable
             Dim paciente_id_local As Integer = 0
-            paciente_id_local = tbcx_central.Rows(row_i).Item("paciente_id_local").ToString
+            Dim solicitud = Convert.ToInt32(tbcx_central.Rows(row_i)("Id"))
+            If Not tbcx_central.Rows(row_i).IsNull("paciente_id_local") Then paciente_id_local = Convert.ToInt32(tbcx_central.Rows(row_i)("paciente_id_local"))
+            Dim pendiente As Integer
+            If pacientesPorVincular.TryGetValue(solicitud, pendiente) Then
+                If paciente_id_local > 0 AndAlso paciente_id_local <> pendiente Then Return False
+                If paciente_id_local = 0 Then
+                    If Not VincularPacienteCirugia(tbcx_central.Rows(row_i), pendiente) Then Return False
+                    paciente_id_local = pendiente
+                End If
+                pacientesPorVincular.Remove(solicitud)
+            End If
             If paciente_id_local > 0 Then
                 tb_paciente = tb_Recordset_MySQL_local("Select ccvepaciente, iNumExpediente from tb_paciente WHERE " & _
                                                         "icvepaciente = '" & paciente_id_local & "'")
                 If tb_paciente.Rows.Count > 0 Then
                     CvePaciente = tb_paciente.Rows(0).Item("ccvepaciente").ToString
                     NumExp = tb_paciente.Rows(0).Item("iNumExpediente").ToString
+                Else
+                    Return False
                 End If
             End If
 
@@ -5156,11 +5141,9 @@ no_insertar:
                     paciente_id = tb_temp_px.Rows(0).Item("icvepaciente").ToString
 
                     '== actualiza el id de paciente para no volverlo a regsitrar ===  ===  ===  ===  === 
-                    Update_Central("ssf_cirugiascontrol", _
-                                   "paciente_id_local = '" & paciente_id & "'", _
-                                   "Id", tbcx_central.Rows(row_i).Item("Id").ToString)
-                    '  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  ===  === 
-
+                    pacientesPorVincular(solicitud) = paciente_id
+                    If Not VincularPacienteCirugia(tbcx_central.Rows(row_i), paciente_id) Then Return False
+                    pacientesPorVincular.Remove(solicitud)
                 Else
                     paciente_id = paciente_id_local
                 End If

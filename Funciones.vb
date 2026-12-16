@@ -2217,41 +2217,42 @@ valida_cantidad_2:
                 adaptador.Fill(movimientos)
                 If movimientos.Rows.Count = 0 Then Throw New InvalidOperationException("No se pudo identificar el movimiento de servicio de la recepción actual.")
                 If CInt(movimientos.Rows(0)("Id")) <> IdRecepcion Then Throw New InvalidOperationException("No se encontró el movimiento de la recepción vigente.")
-                If movimientos.Rows.Count = 1 Then
-                    ' Una sola recepción en esta estancia: no requiere salidas ni traslados anteriores.
-                    Dim actual As DataRow = movimientos.Rows(0)
-                    Dim servicioActual As String = CStr(actual("servicio"))
-                    If CStr(actual("area")) <> "HOSPITALIZACION" OrElse servicioActual = "UTQ" OrElse servicioActual = "QUIROFANO" OrElse servicioActual = "RECUPERACION" Then
-                        Throw New InvalidOperationException("La recepción actual no pertenece a hospitalización facturable.")
-                    End If
-                    Return CDate(actual("fchHoraRecepcion"))
+                Dim esHospitalizacionFacturable As Func(Of DataRow, Boolean) =
+                    Function(movimiento)
+                        Dim servicio As String = CStr(movimiento("servicio"))
+                        Return CStr(movimiento("area")) = "HOSPITALIZACION" AndAlso
+                            servicio <> "UTQ" AndAlso servicio <> "QUIROFANO" AndAlso servicio <> "RECUPERACION"
+                    End Function
+                If Not esHospitalizacionFacturable(movimientos.Rows(0)) Then
+                    Throw New InvalidOperationException("La recepción actual no pertenece a hospitalización facturable.")
                 End If
-                Dim ingreso As DateTime = DateTime.MinValue
+
+                ' Solo hace falta validar la cadena hasta la hospitalización facturable más antigua.
+                ' Los servicios anteriores a ella no pueden adelantar el inicio del cobro.
+                Dim indiceHospitalizacionAnterior As Integer = movimientos.Rows.Count - 1
+                While indiceHospitalizacionAnterior > 0 AndAlso Not esHospitalizacionFacturable(movimientos.Rows(indiceHospitalizacionAnterior))
+                    indiceHospitalizacionAnterior -= 1
+                End While
+
+                Dim ingreso As DateTime = recepcionActual
                 Dim siguiente As DateTime = recepcionActual
-                Dim primerMovimiento As Boolean = True
-                For Each movimiento As DataRow In movimientos.Rows
+                For indice As Integer = 1 To indiceHospitalizacionAnterior
+                    Dim movimiento As DataRow = movimientos.Rows(indice)
                     Dim entrada As DateTime = CDate(movimiento("fchHoraRecepcion"))
-                    If primerMovimiento Then
-                        primerMovimiento = False
-                    Else
-                        If IsDBNull(movimiento("fchregistro_Egr")) OrElse IsDBNull(movimiento("iHora_Egr")) Then
-                            Throw New InvalidOperationException("Falta fecha u hora de salida para verificar la continuidad del traslado.")
-                        End If
-                        Dim hora As TimeSpan = TimeSpan.Parse(movimiento("iHora_Egr").ToString(), Globalization.CultureInfo.InvariantCulture)
-                        If hora < TimeSpan.Zero OrElse hora >= TimeSpan.FromDays(1) Then Throw New InvalidOperationException("Hora de salida del servicio inválida.")
-                        Dim salida As DateTime = CDate(movimiento("fchregistro_Egr")).Date.Add(hora)
-                        If salida < entrada Then Throw New InvalidOperationException("La salida del servicio es anterior a su ingreso.")
-                        ' Seis horas exactas siguen siendo el mismo ingreso. Comparar tiempo real, no límites de DateDiff.
-                        If siguiente - salida > TimeSpan.FromHours(6) Then Exit For
+                    If IsDBNull(movimiento("fchregistro_Egr")) OrElse IsDBNull(movimiento("iHora_Egr")) Then
+                        Throw New InvalidOperationException("Falta fecha u hora de salida para verificar la continuidad del traslado.")
                     End If
-                    ' Los servicios intermedios enlazan traslados, pero urgencias y áreas excluidas no inician el cobro.
-                    Dim servicio As String = CStr(movimiento("servicio"))
-                    If CStr(movimiento("area")) = "HOSPITALIZACION" AndAlso servicio <> "UTQ" AndAlso servicio <> "QUIROFANO" AndAlso servicio <> "RECUPERACION" Then
+                    Dim hora As TimeSpan = TimeSpan.Parse(movimiento("iHora_Egr").ToString(), Globalization.CultureInfo.InvariantCulture)
+                    If hora < TimeSpan.Zero OrElse hora >= TimeSpan.FromDays(1) Then Throw New InvalidOperationException("Hora de salida del servicio inválida.")
+                    Dim salida As DateTime = CDate(movimiento("fchregistro_Egr")).Date.Add(hora)
+                    If salida < entrada Then Throw New InvalidOperationException("La salida del servicio es anterior a su ingreso.")
+                    ' Medir el lapso entre servicios. Una espera de seis horas exactas conserva la continuidad.
+                    If siguiente - salida > TimeSpan.FromHours(6) Then Exit For
+                    If esHospitalizacionFacturable(movimiento) Then
                         ingreso = entrada
                     End If
                     siguiente = entrada
                 Next
-                If ingreso = DateTime.MinValue Then Throw New InvalidOperationException("No se encontró el primer ingreso a hospitalización de la estancia actual.")
                 Return ingreso
             End Using
         End Using

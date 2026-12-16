@@ -149,13 +149,74 @@ Public Class frmInterface
         Return False
     End Function
 
-    Private Sub RegistrarErrorCentral(ByVal fallo As Exception, ByVal canal As MySqlConnector.MySqlConnection, ByVal operacion As String)
-        If EsFalloDeTransporte(fallo, canal) Then NotificarDesconexionCentral()
-        Dim codigo As String = fallo.GetType().Name
-        If TypeOf fallo Is MySqlConnector.MySqlException Then codigo &= " MySQL=" & DirectCast(fallo, MySqlConnector.MySqlException).Number.ToString()
-        ' No registrar consultas, datos de pacientes ni credenciales.
-        AgregarLog(100, "[Central] " & operacion & ": " & codigo & ". La función no reintenta la operación SQL.")
+    ' Acceso protegido por bloqueoConexionCentral. Una operación correcta cancela la prueba pendiente.
+    Private ReadOnly actividadCentral As New Dictionary(Of MySqlConnector.MySqlConnection, DateTime)
+    Private ReadOnly pruebasPendientes As New Dictionary(Of MySqlConnector.MySqlConnection, Object)
+
+    Private Sub RegistrarActividadCentral(canal As MySqlConnector.MySqlConnection)
+        actividadCentral(canal) = DateTime.UtcNow
+        pruebasPendientes.Remove(canal)
     End Sub
+
+    Private Sub RegistrarErrorCentral(ByVal fallo As Exception, ByVal canal As MySqlConnector.MySqlConnection, ByVal operacion As String,
+                                      Optional reloj As System.Diagnostics.Stopwatch = Nothing, Optional confirmacion As Boolean = False)
+        Dim mysql = TryCast(fallo, MySqlConnector.MySqlException)
+        Dim nombre = If(canal Is cx_MySQL_CentralAsyncALM, "Almacén", If(canal Is cx_MySQL_CentralAsync, "General",
+                     If(canal Is cx_MySQL_Admin, "Admin", "Principal")))
+        Dim codigo As String = fallo.GetType().Name
+        If mysql IsNot Nothing Then codigo &= " MySQL=" & mysql.Number.ToString() & " " & mysql.ErrorCode.ToString()
+        If reloj IsNot Nothing Then codigo &= " " & reloj.ElapsedMilliseconds.ToString() & " ms"
+        Dim causa = fallo.GetBaseException()
+        If causa IsNot fallo Then codigo &= " causa=" & causa.GetType().Name
+        If TypeOf causa Is System.Net.Sockets.SocketException Then codigo &= " " & DirectCast(causa, System.Net.Sockets.SocketException).SocketErrorCode.ToString()
+        ' No incluir SQL, valores, credenciales ni mensajes del servidor.
+        AgregarLog(100, "[Central/" & nombre & "] " & operacion & ": " & codigo & ". No se repite la operación SQL.")
+
+        If Not confirmacion AndAlso mysql IsNot Nothing AndAlso mysql.Number = -1 AndAlso CentralDisponible AndAlso
+           canal IsNot Nothing AndAlso canal.State = ConnectionState.Open AndAlso canal IsNot cx_MySQL_Admin Then
+            SyncLock bloqueoConexionCentral
+                If Not pruebasPendientes.ContainsKey(canal) Then
+                    Dim marca As New Object()
+                    pruebasPendientes.Add(canal, marca)
+                    Dim pendiente As Task = ConfirmarCanalAsync(canal, marca)
+                End If
+            End SyncLock
+        ElseIf confirmacion OrElse EsFalloDeTransporte(fallo, canal) Then
+            NotificarDesconexionCentral()
+        End If
+    End Sub
+
+    Private Async Function ConfirmarCanalAsync(canal As MySqlConnector.MySqlConnection, marca As Object) As Task
+        ' Esperar fuera del bloqueo. La confirmación solo ejecuta SELECT 1.
+        Await Task.Delay(3000).ConfigureAwait(False)
+        SyncLock bloqueoConexionCentral
+            Dim actual As Object = Nothing
+            If Not pruebasPendientes.TryGetValue(canal, actual) OrElse actual IsNot marca Then Return
+            pruebasPendientes.Remove(canal)
+            If Not CentralDisponible OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse
+               Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 Then Return
+            ProbarCanalCentral(canal, True)
+        End SyncLock
+    End Function
+
+    Private Function ProbarCanalCentral(canal As MySqlConnector.MySqlConnection, confirmacion As Boolean) As Boolean
+        Dim reloj = System.Diagnostics.Stopwatch.StartNew()
+        Try
+            If canal Is Nothing OrElse canal.State <> ConnectionState.Open Then
+                NotificarDesconexionCentral()
+                Return False
+            End If
+            Using comando As New MySqlConnector.MySqlCommand("SELECT 1", canal)
+                comando.CommandTimeout = 10
+                comando.ExecuteScalar()
+            End Using
+            RegistrarActividadCentral(canal)
+            Return True
+        Catch ex As Exception
+            RegistrarErrorCentral(ex, canal, If(confirmacion, "Confirmar disponibilidad", "Comprobar disponibilidad"), reloj, confirmacion)
+            Return False
+        End Try
+    End Function
 
     Private Sub NotificarDesconexionCentral(Optional ByVal motivo As String = "")
         If Interlocked.Exchange(estadoConexionCentral, 0) = 1 OrElse Not String.IsNullOrWhiteSpace(motivo) Then
@@ -170,29 +231,22 @@ Public Class frmInterface
 
     Public Function DetectarEstadoConexionCentral() As Boolean
         SyncLock bloqueoConexionCentral
-            Dim comprobado As MySqlConnector.MySqlConnection = Nothing
-            Try
-                For Each canal As MySqlConnector.MySqlConnection In New MySqlConnector.MySqlConnection() {cx_MySQL_Central, cx_MySQL_CentralAsync, cx_MySQL_CentralAsyncALM}
-                    comprobado = canal
-                    If canal Is Nothing OrElse canal.State <> ConnectionState.Open Then
-                        NotificarDesconexionCentral()
-                        Return False
-                    End If
-                    Using comando As New MySqlConnector.MySqlCommand("SELECT 1", canal)
-                        comando.CommandTimeout = 5
-                        comando.ExecuteScalar()
-                    End Using
-                Next
-                Return True
-            Catch ex As Exception
-                RegistrarErrorCentral(ex, comprobado, "Comprobar disponibilidad")
-                Return False
-            End Try
+            For Each canal As MySqlConnector.MySqlConnection In New MySqlConnector.MySqlConnection() {cx_MySQL_Central, cx_MySQL_CentralAsync, cx_MySQL_CentralAsyncALM}
+                Dim ultima As DateTime
+                If canal IsNot Nothing AndAlso canal.State = ConnectionState.Open Then
+                    If pruebasPendientes.ContainsKey(canal) Then Continue For
+                    If actividadCentral.TryGetValue(canal, ultima) AndAlso ultima > DateTime.UtcNow.AddSeconds(-60) Then Continue For
+                End If
+                If Not ProbarCanalCentral(canal, False) Then Return False
+            Next
+            Return True
         End SyncLock
     End Function
 
     Private Sub CerrarConexionesCentrales()
         SyncLock bloqueoConexionCentral
+            pruebasPendientes.Clear()
+            actividadCentral.Clear()
             For Each canal As MySqlConnector.MySqlConnection In New MySqlConnector.MySqlConnection() {cx_MySQL_Central, cx_MySQL_CentralAsync, cx_MySQL_CentralAsyncALM, cx_MySQL_Admin}
                 If canal Is Nothing Then Continue For
                 Try
@@ -220,7 +274,7 @@ Public Class frmInterface
             SyncLock bloqueoConexionCentral
                 If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return
                 If CentralDisponible Then
-                    Interlocked.Exchange(proximaComprobacionCentralTicks, DateTime.UtcNow.AddSeconds(30).Ticks)
+                    Interlocked.Exchange(proximaComprobacionCentralTicks, DateTime.UtcNow.AddSeconds(60).Ticks)
                     DetectarEstadoConexionCentral()
                 Else
                     intentosReconexionCentral += 1
@@ -233,7 +287,7 @@ Public Class frmInterface
                     If conectado Then
                         Interlocked.Exchange(estadoConexionCentral, 1)
                         intentosReconexionCentral = 0
-                        Interlocked.Exchange(proximaComprobacionCentralTicks, DateTime.UtcNow.AddSeconds(30).Ticks)
+                        Interlocked.Exchange(proximaComprobacionCentralTicks, DateTime.UtcNow.AddSeconds(60).Ticks)
                         HabilitarEstatusConexionCentral(True)
                         AgregarLog(100, "[Central] Los tres canales están conectados.")
                     Else
@@ -286,6 +340,7 @@ Public Class frmInterface
             End If
 
             tb_ClienteData = tb_Recordset_MySQL_Admin("SELECT * FROM ssf_clientes WHERE clues = '" & clues & "'")
+            If tb_ClienteData Is Nothing Then Return False
             If tb_ClienteData.Rows.Count = 0 Then
                 AgregarLog(500, ".Error de Conexión con el Servidor. ")
                 Return False
@@ -801,7 +856,7 @@ Public Class frmInterface
 
                     If CompletarAltaReplica(table_name, campo_llave, campo_llave_value_id, set_value, tb_temp_insert, archivos,
                                            tb_his_replica_local.Rows(i), lecturaCompleta, AddressOf Update_localAsync,
-                                           AddressOf Insert_CentralAsync, AddressOf tb_Recordset_MySQL_CentralAsync, AddressOf Update_FotoSistema_CentralAsync) Then
+                                           AddressOf Insert_CentralAsync, AddressOf tb_Recordset_MySQL_CentralAsync, AddressOf Update_FotoSistema_CentralAsync, AddressOf Update_CentralAsync) Then
                         Update_CentralAsync("fchactual", "fchActual = current_timestamp", "Id", 1)
                         Update_localAsync("his_replica", "sinc = 0", "id", tb_his_replica_local.Rows(i).Item("id").ToString)
                     End If
@@ -1028,7 +1083,7 @@ Public Class frmInterface
 
                     If CompletarAltaReplica(table_name, campo_llave, campo_llave_value_id, set_value, tb_temp_insert, archivos,
                                            tb_his_replica_local.Rows(i), lecturaCompleta, AddressOf Update_localAsyncALM,
-                                           AddressOf Insert_CentralAsyncALM, AddressOf tb_Recordset_MySQL_CentralAsyncALM, AddressOf Update_FotoSistema_CentralAsyncALM) Then
+                                           AddressOf Insert_CentralAsyncALM, AddressOf tb_Recordset_MySQL_CentralAsyncALM, AddressOf Update_FotoSistema_CentralAsyncALM, AddressOf Update_CentralAsyncALM) Then
                         Update_CentralAsyncALM("fchactual", "fchActual = current_timestamp", "Id", 1)
                         Update_localAsyncALM("his_replica", "sinc = 0", "id", tb_his_replica_local.Rows(i).Item("id").ToString)
                     End If
@@ -1570,7 +1625,7 @@ Public Class frmInterface
 
                     If CompletarAltaReplica(table_name, campo_llave, campo_llave_value_id, set_value, tb_temp_insert, archivos,
                                            tb_his_replica_local.Rows(i), lecturaCompleta, AddressOf Update_local,
-                                           AddressOf Insert_Central, AddressOf tb_Recordset_MySQL_Central, AddressOf Update_FotoSistema_Central) Then
+                                           AddressOf Insert_Central, AddressOf tb_Recordset_MySQL_Central, AddressOf Update_FotoSistema_Central, AddressOf Update_Central) Then
                         Update_Central("fchactual", "fchActual = current_timestamp", "Id", 1)
                         Update_local("his_replica", "sinc = 0", "id", tb_his_replica_local.Rows(i).Item("id").ToString)
                     End If
@@ -1776,7 +1831,7 @@ Public Class frmInterface
 
                     If CompletarAltaReplica(table_name, campo_llave, campo_llave_value_id, set_value, tb_temp_insert, archivos,
                                            tb_his_replica_local.Rows(i), lecturaCompleta, AddressOf Update_local,
-                                           AddressOf Insert_Central, AddressOf tb_Recordset_MySQL_Central, AddressOf Update_FotoSistema_Central) Then
+                                           AddressOf Insert_Central, AddressOf tb_Recordset_MySQL_Central, AddressOf Update_FotoSistema_Central, AddressOf Update_Central) Then
                         Update_Central("fchactual", "fchActual = current_timestamp", "Id", 1)
                         Update_local("his_replica", "sinc = 0", "id", tb_his_replica_local.Rows(i).Item("id").ToString)
                     End If
@@ -1976,7 +2031,7 @@ Public Class frmInterface
 
                     If CompletarAltaReplica(table_name, campo_llave, campo_llave_value_id, set_value, tb_temp_insert, archivos,
                                            tb_his_replica_local.Rows(i), lecturaCompleta, AddressOf Update_local,
-                                           AddressOf Insert_Central, AddressOf tb_Recordset_MySQL_Central, AddressOf Update_FotoSistema_Central) Then
+                                           AddressOf Insert_Central, AddressOf tb_Recordset_MySQL_Central, AddressOf Update_FotoSistema_Central, AddressOf Update_Central) Then
                         Update_Central("fchactual", "fchActual = current_timestamp", "Id", 1)
                         Update_local("his_replica", "sinc = 0", "id", tb_his_replica_local.Rows(i).Item("id").ToString)
                     End If
@@ -2115,7 +2170,7 @@ Public Class frmInterface
             Return False
         End If
         Using portal As DataTable = consultarPortal("SELECT COUNT(*)" & destino & "@guid", clavePortal)
-            If portal.Rows.Count <> 1 OrElse portal.Rows(0)(0).ToString() <> "0" Then
+            If portal Is Nothing OrElse portal.Rows.Count <> 1 OrElse portal.Rows(0)(0).ToString() <> "0" Then
                 AgregarLog(100, "Réplica: no se confirmó la ausencia en el portal después del DELETE de " & referencia)
                 Return False
             End If
@@ -2168,7 +2223,7 @@ Public Class frmInterface
         ' COUNT(*) devuelve una fila incluso cuando la fila buscada no existe.
         Using portal As DataTable = consultar("SELECT COUNT(*) FROM " & tablaSql & " WHERE " & campoPortalSql & " = @guid", clavePortal)
             Dim cantidad As Long
-            If portal.Rows.Count <> 1 OrElse Not Long.TryParse(portal.Rows(0)(0).ToString(), cantidad) OrElse cantidad <> 0 Then Return False
+            If portal Is Nothing OrElse portal.Rows.Count <> 1 OrElse Not Long.TryParse(portal.Rows(0)(0).ToString(), cantidad) OrElse cantidad <> 0 Then Return False
         End Using
 
         ' Volver a verificar la ausencia local al cerrar el movimiento, por si la fila se recreó.
@@ -2186,7 +2241,7 @@ Public Class frmInterface
             Using servicioLocal As DataTable = tb_Recordset_MySQL_localAsync("SELECT guid_system FROM tb_servicios_sistemas WHERE id = @idServicio", idServicioLocal)
                 If servicioLocal.Rows.Count = 1 AndAlso Not String.IsNullOrWhiteSpace(servicioLocal.Rows(0)("guid_system").ToString()) Then
                     Using servicioPortal As DataTable = tb_Recordset_MySQL_CentralAsync("SELECT id FROM tb_servicios_sistemas WHERE guid_system = @guid", servicioLocal.Rows(0)("guid_system"))
-                        If servicioPortal.Rows.Count = 1 Then
+                        If servicioPortal IsNot Nothing AndAlso servicioPortal.Rows.Count = 1 Then
                             ' Solo se modifica la copia en memoria que se enviará al portal.
                             detalle("servicio_id") = servicioPortal.Rows(0)("id")
                             Return True
@@ -2212,7 +2267,7 @@ Public Class frmInterface
                 Dim faltantes As List(Of DataRow)
                 Using referenciasPortal As DataTable = tb_Recordset_MySQL_Central(
                     "SELECT Id FROM tb_ts_doctos_ftp WHERE idDocto = @guid", idDocumento)
-                    If Not referenciasPortal.Columns.Contains("Id") Then Return False
+                    If referenciasPortal Is Nothing OrElse Not referenciasPortal.Columns.Contains("Id") Then Return False
                     Dim idsPortal As New HashSet(Of Long)(referenciasPortal.Rows.Cast(Of DataRow)().
                         Select(Function(referencia) Convert.ToInt64(referencia("Id"))))
                     faltantes = referencias.Rows.Cast(Of DataRow)().
@@ -2245,7 +2300,7 @@ Public Class frmInterface
         Dim filtro As String = " FROM " & tabla & " WHERE Id = @guid"
         Using portal As DataTable = tb_Recordset_MySQL_Central("SELECT Id, " & String.Join(", ", identidad) & filtro, id)
             ' Un resultado sin columnas indica que la consulta no se completó.
-            If portal.Columns.Count <> identidad.Length + 1 OrElse portal.Rows.Count > 1 Then Return False
+            If portal Is Nothing OrElse portal.Columns.Count <> identidad.Length + 1 OrElse portal.Rows.Count > 1 Then Return False
             If portal.Rows.Count = 1 Then
                 ' Una clave ocupada por otro expediente o documento requiere revisión.
                 Return Not validarIdentidad OrElse identidad.All(Function(campo) Object.Equals(fila(campo), portal.Rows(0)(campo)))
@@ -2264,7 +2319,7 @@ Public Class frmInterface
         If Not Update_Central("INSERT INTO " & tabla & " SET " & String.Join(", ", asignaciones), parametros) Then Return False
 
         Using portal As DataTable = tb_Recordset_MySQL_Central("SELECT *" & filtro, id)
-            If portal.Rows.Count <> 1 Then Return False
+            If portal Is Nothing OrElse portal.Rows.Count <> 1 Then Return False
             For Each columna As DataColumn In fila.Table.Columns
                 If Not portal.Columns.Contains(columna.ColumnName) Then Return False
                 Dim original As Object = fila(columna)
@@ -2281,12 +2336,140 @@ Public Class frmInterface
         Return True
     End Function
 
+    Private Shared Function CamposIdentidadReplica(ByVal tabla As String) As String()
+        Select Case tabla.ToLowerInvariant()
+            Case "tb_ticketsec_detalle"
+                Return {"icveticketec", "cNumTicketEC", "ccvematerial", "fchregistro"}
+            Case "tb_urg_recepcion"
+                Return {"ccvepaciente", "fchHoraRecepcion"}
+            Case "tb_almacen_existencias_lote"
+                Return {"ccvematerial", "ccvealmacen", "cNumLote"}
+            Case "tb_almacen_existencias"
+                Return {"ccvematerial", "ccvealmacen"}
+            Case Else
+                Return Nothing
+        End Select
+    End Function
+
+    Private Shared Function CoincidenCamposReplica(ByVal origen As DataRow, ByVal destino As DataRow, ByVal campos As IEnumerable(Of String)) As Boolean
+        For Each campo As String In campos
+            If Not origen.Table.Columns.Contains(campo) OrElse Not destino.Table.Columns.Contains(campo) Then Return False
+            Dim valor As Object = origen(campo)
+            Dim binario As Byte() = TryCast(valor, Byte())
+            If binario IsNot Nothing Then
+                Dim otro As Byte() = TryCast(destino(campo), Byte())
+                If otro Is Nothing OrElse Not binario.SequenceEqual(otro) Then Return False
+            ElseIf Not Object.Equals(valor, destino(campo)) Then
+                Return False
+            End If
+        Next
+        Return True
+    End Function
+
+    Private Shared Function LeerDestinoReplica(ByVal tabla As String, ByVal campoId As String, ByVal id As Object,
+                                              ByVal consultar As Func(Of String, Object, DataTable)) As DataTable
+        ' La consulta exitosa devuelve una fila incluso cuando falta el destino. Una tabla vacía indica un fallo.
+        Dim sql As String = "SELECT destino.* FROM (SELECT 1) AS comprobacion LEFT JOIN `" & tabla &
+                            "` AS destino ON destino.`" & campoId & "` = @guid"
+        Return consultar(sql, id)
+    End Function
+
+    Private Shared Function ValidarRecuperacionReplica(ByVal tabla As String, ByVal fila As DataRow, ByVal identidad As String(),
+                                                      ByVal consultar As Func(Of String, Object, DataTable),
+                                                      Optional ByRef condicionAlta As String = Nothing,
+                                                      Optional ByVal parametrosAlta As Dictionary(Of String, Object) = Nothing) As String
+        Dim parametros As New Dictionary(Of String, Object)()
+        Dim filtros As New List(Of String)()
+        For Each campo As String In identidad
+            If Not fila.Table.Columns.Contains(campo) OrElse fila.IsNull(campo) OrElse String.IsNullOrWhiteSpace(fila(campo).ToString()) Then
+                Return "identidad local incompleta"
+            End If
+            Dim nombre As String = "@identidad" & filtros.Count.ToString()
+            parametros.Add(nombre, fila(campo))
+            filtros.Add("`" & campo & "` <=> " & nombre)
+        Next
+
+        Dim dependencias As String
+        Select Case tabla
+            Case "tb_ticketsec_detalle"
+                dependencias = "(SELECT COUNT(*) FROM tb_ticketsec WHERE icveticketec=@identidad0 AND cNumTicketec=@identidad1)=1"
+            Case "tb_urg_recepcion"
+                If Not fila.Table.Columns.Contains("iNumExpediente") OrElse fila.IsNull("iNumExpediente") OrElse
+                   String.IsNullOrWhiteSpace(fila("iNumExpediente").ToString()) Then Return "expediente local incompleto"
+                parametros.Add("@expediente", fila("iNumExpediente"))
+                dependencias = "(SELECT COUNT(*) FROM tb_paciente WHERE ccvepaciente=@identidad0 AND iNumExpediente=@expediente)=1"
+            Case Else
+                dependencias = "(SELECT COUNT(*) FROM tb_materiales WHERE ccvematerial=@identidad0)=1 " &
+                               "AND (SELECT COUNT(*) FROM cat_almacen WHERE ccvealmacen=@identidad1)=1"
+        End Select
+
+        Dim coincidencia As String = "EXISTS (SELECT 1 FROM `" & tabla & "` WHERE " & String.Join(" AND ", filtros) & ")"
+        condicionAlta = "NOT " & coincidencia & " AND " & dependencias
+        If parametrosAlta IsNot Nothing Then
+            For Each parametro As KeyValuePair(Of String, Object) In parametros
+                parametrosAlta.Add(parametro.Key, parametro.Value)
+            Next
+        End If
+        Dim sql As String = "SELECT CASE WHEN " & coincidencia & " THEN 1 WHEN " & dependencias & " THEN 0 ELSE 2 END"
+        Using verificacion As DataTable = consultar(sql, parametros)
+            If verificacion Is Nothing OrElse verificacion.Rows.Count <> 1 Then Return "no se pudo verificar identidad y dependencias en el portal"
+            Select Case Convert.ToInt32(verificacion.Rows(0)(0))
+                Case 0 : Return Nothing
+                Case 1 : Return "existe una fila con la misma identidad en el portal"
+                Case Else : Return "falta una dependencia en el portal o hay más de una coincidencia"
+            End Select
+        End Using
+    End Function
+
+    Private Function EncolarAltaFaltante(ByVal tabla As String, ByVal campoId As String, ByVal idLocal As Long, ByVal movimiento As DataRow,
+                                       ByVal actualizarLocal As Func(Of String, Dictionary(Of String, Object), Boolean)) As Boolean
+        Dim parametros As New Dictionary(Of String, Object) From {
+            {"@tablaReplica", tabla}, {"@filaReplica", idLocal}, {"@movimiento", movimiento("id")}
+        }
+        Dim sql As String = "INSERT INTO his_replica (tabla_afectada,tipo_operacion,fecha,id_tabla_afectada,sinc) " &
+                            "SELECT @tablaReplica,'INSERT',NOW(),origen.`" & campoId & "`,1 FROM `" & tabla &
+                            "` origen WHERE origen.`" & campoId & "`=@filaReplica " &
+                            "AND EXISTS(SELECT 1 FROM his_replica u WHERE u.id=@movimiento AND u.tabla_afectada=@tablaReplica " &
+                            "AND u.id_tabla_afectada=@filaReplica AND u.tipo_operacion='UPDATE' AND u.sinc=1) " &
+                            "AND NOT EXISTS(SELECT 1 FROM his_replica r WHERE r.tabla_afectada=@tablaReplica AND r.id_tabla_afectada=@filaReplica " &
+                            "AND ((r.sinc=1 AND r.tipo_operacion IN ('INSERT','DELETE')) OR (r.tipo_operacion='DELETE' AND r.id>@movimiento)))"
+        Return actualizarLocal(sql, parametros)
+    End Function
+
+    Private ReadOnly motivosReplica As New System.Collections.Concurrent.ConcurrentDictionary(Of Long, Tuple(Of String, Integer, DateTime))()
+    Private Shared ReadOnly esperaReplica As Integer() = {5, 15, 30, 60}
+
+    Private Function PuedeVerificarReplica(ByVal movimiento As DataRow) As Boolean
+        Dim estado As Tuple(Of String, Integer, DateTime) = Nothing
+        Return Not motivosReplica.TryGetValue(Convert.ToInt64(movimiento("id")), estado) OrElse DateTime.UtcNow >= estado.Item3
+    End Function
+
+    Private Function InformarVerificacionReplica(ByVal movimiento As DataRow, ByVal referencia As String,
+                                                ByVal motivo As String, Optional ByVal confirmado As Boolean = False) As Boolean
+        Dim id As Long = Convert.ToInt64(movimiento("id"))
+        Dim anterior As Tuple(Of String, Integer, DateTime) = Nothing
+        If confirmado Then
+            motivosReplica.TryRemove(id, anterior)
+        Else
+            Dim repetido As Boolean = motivosReplica.TryGetValue(id, anterior) AndAlso anterior.Item1 = motivo
+            Dim intento As Integer = If(repetido, Math.Min(anterior.Item2 + 1, esperaReplica.Length - 1), 0)
+            If motivosReplica.Count >= 4096 Then motivosReplica.Clear()
+            motivosReplica(id) = Tuple.Create(motivo, intento, DateTime.UtcNow.AddSeconds(esperaReplica(intento)))
+            If repetido Then Return False
+        End If
+        Dim texto As String = "Réplica " & id.ToString() & " (" & movimiento("tipo_operacion").ToString() & "): " & referencia & ". " & motivo
+        LogEventos.Escribir(texto)
+        If Not confirmado Then AgregarLog(100, texto)
+        Return confirmado
+    End Function
+
     Private Function CompletarActualizacionReplica(ByVal tabla As String, ByVal campoId As String, ByVal idLocal As Long,
                                                    ByVal datosLocales As DataTable, ByVal movimiento As DataRow,
                                                    ByVal lecturaCompleta As Boolean, ByVal consultar As Func(Of String, Object, DataTable),
                                                    ByVal actualizarLocal As Func(Of String, Dictionary(Of String, Object), Boolean),
                                                    ByVal actualizar As Func(Of String, Dictionary(Of String, Object), Boolean)) As Boolean
-        Dim referencia As String = tabla & ", ID local " & idLocal & ". El movimiento sigue pendiente."
+        Dim identificacion As String = tabla & ", ID local " & idLocal
+        Dim referencia As String = identificacion & ". El movimiento sigue pendiente."
         If datosLocales.Rows.Count <> 1 Then
             If Not CerrarReplicaFilaEliminada(tabla, campoId, idLocal.ToString(System.Globalization.CultureInfo.InvariantCulture),
                                               datosLocales, movimiento, lecturaCompleta, consultar, actualizarLocal) Then
@@ -2306,6 +2489,9 @@ Public Class frmInterface
 
         Dim campoPortal As String = campoId
         Dim clavePortal As Object = idLocal
+        Dim identidad As String() = CamposIdentidadReplica(tabla)
+        Dim verificar As Boolean = identidad IsNot Nothing AndAlso Not datosLocales.Columns.Contains("guid_system")
+        If verificar AndAlso Not PuedeVerificarReplica(movimiento) Then Return False
         Dim excluidas As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {campoId, "guid_system"}
         Select Case tabla.ToLowerInvariant()
             Case "tb_servicios_sistemas"
@@ -2352,6 +2538,47 @@ Public Class frmInterface
         End If
         Dim sql As String = "UPDATE `" & tabla.Replace("`", "``") & "` SET " & String.Join(", ", asignaciones) &
                             " WHERE `" & campoPortal.Replace("`", "``") & "` = @clave"
+        If verificar Then
+            Dim campos = datosLocales.Columns.Cast(Of DataColumn)().Select(Function(columna) columna.ColumnName).
+                Where(Function(campo) Not excluidas.Contains(campo)).ToArray()
+            Using destino As DataTable = LeerDestinoReplica(tabla, campoId, idLocal, consultar)
+                If destino Is Nothing OrElse Not lecturaCompleta OrElse destino.Rows.Count <> 1 OrElse Not destino.Columns.Contains(campoId) Then
+                    Return InformarVerificacionReplica(movimiento, identificacion, "No se confirmó la lectura de origen y destino.")
+                End If
+
+                If destino.Rows(0).IsNull(campoId) Then
+                    Dim motivo As String = ValidarRecuperacionReplica(tabla.ToLowerInvariant(), fila, identidad, consultar)
+                    If motivo IsNot Nothing Then Return InformarVerificacionReplica(movimiento, identificacion, motivo)
+                    If EncolarAltaFaltante(tabla, campoId, idLocal, movimiento, actualizarLocal) Then
+                        Return InformarVerificacionReplica(movimiento, identificacion, "Alta ausente. Se encoló el INSERT de recuperación.")
+                    End If
+                    Return InformarVerificacionReplica(movimiento, identificacion, "Alta ausente. No se agregó otro INSERT.")
+                End If
+
+                If Not CoincidenCamposReplica(fila, destino.Rows(0), identidad) Then
+                    Return InformarVerificacionReplica(movimiento, identificacion, "La clave del portal corresponde a otra identidad.")
+                End If
+                If CoincidenCamposReplica(fila, destino.Rows(0), campos) Then
+                    Return InformarVerificacionReplica(movimiento, identificacion, "Confirmado por coincidencia de los campos del UPDATE.", True)
+                End If
+            End Using
+
+            For indice As Integer = 0 To identidad.Length - 1
+                Dim parametro As String = "@control" & indice.ToString()
+                Dim valor As Object = fila(identidad(indice))
+                Dim binario As String = If(TypeOf valor Is String, "BINARY ", "")
+                sql &= " AND " & binario & "`" & identidad(indice) & "` <=> " & binario & parametro
+                parametros.Add(parametro, valor)
+            Next
+            actualizar(sql, parametros)
+            Using destino As DataTable = LeerDestinoReplica(tabla, campoId, idLocal, consultar)
+                If destino IsNot Nothing AndAlso destino.Rows.Count = 1 AndAlso destino.Columns.Contains(campoId) AndAlso Not destino.Rows(0).IsNull(campoId) AndAlso
+                   CoincidenCamposReplica(fila, destino.Rows(0), campos) Then
+                    Return InformarVerificacionReplica(movimiento, identificacion, "UPDATE confirmado en el portal.", True)
+                End If
+            End Using
+            Return InformarVerificacionReplica(movimiento, identificacion, "No se confirmó el contenido del UPDATE en el portal.")
+        End If
         If String.Equals(tabla, "tb_servicios_sistemas", StringComparison.OrdinalIgnoreCase) OrElse
            String.Equals(tabla, "tb_servicios_sistemas_detalle", StringComparison.OrdinalIgnoreCase) Then
             ' Un cambio marcado en el portal tiene prioridad hasta completar su descarga.
@@ -2372,14 +2599,39 @@ Public Class frmInterface
                                         ByVal actualizarLocal As Func(Of String, Dictionary(Of String, Object), Boolean),
                                         ByVal insertar As Func(Of String, String, Boolean),
                                         ByVal consultar As Func(Of String, Object, DataTable),
-                                        ByVal enviarArchivo As Func(Of String, String, String, Object, Byte(), Boolean, Boolean)) As Boolean
-        Dim referencia As String = tabla & ", ID local " & idLocal & ". El movimiento sigue pendiente."
+                                        ByVal enviarArchivo As Func(Of String, String, String, Object, Byte(), Boolean, Boolean),
+                                        ByVal ejecutarPortal As Func(Of String, Dictionary(Of String, Object), Boolean)) As Boolean
+        Dim identificacion As String = tabla & ", ID local " & idLocal
+        Dim referencia As String = identificacion & ". El movimiento sigue pendiente."
         If datosLocales.Rows.Count <> 1 OrElse String.IsNullOrEmpty(campoId) OrElse String.IsNullOrWhiteSpace(valores) Then
             If Not CerrarReplicaFilaEliminada(tabla, campoId, idLocal, datosLocales, movimiento,
                                               lecturaCompleta, consultar, actualizarLocal) Then
                 AgregarLog(100, "Réplica: no se pudo leer la fila local para el alta de " & referencia)
             End If
             Return False
+        End If
+
+        Dim identidad As String() = CamposIdentidadReplica(tabla)
+        If Not datosLocales.Columns.Contains("guid_system") AndAlso
+           (identidad IsNot Nothing OrElse String.Equals(tabla, "tb_almacen_bitacora_detalle", StringComparison.OrdinalIgnoreCase) OrElse
+            String.Equals(tabla, "tb_movimientos_material", StringComparison.OrdinalIgnoreCase)) Then
+            ' El lote se lee por ID. Un UPDATE anterior que sigue pendiente identifica un alta de recuperación.
+            ' Un alta ordinaria puede compartir material y fecha con otras partidas válidas.
+            Dim idAlta As Long = Convert.ToInt64(movimiento("id"))
+            Dim altaDeRecuperacion As Boolean = identidad IsNot Nothing AndAlso movimiento.Table.Rows.Cast(Of DataRow)().Any(
+                Function(otra) Convert.ToInt64(otra("id")) < idAlta AndAlso
+                    String.Equals(otra("tipo_operacion").ToString(), "UPDATE", StringComparison.OrdinalIgnoreCase) AndAlso
+                    String.Equals(otra("tabla_afectada").ToString(), tabla, StringComparison.OrdinalIgnoreCase) AndAlso
+                    otra("id_tabla_afectada").ToString() = idLocal)
+            If altaDeRecuperacion AndAlso movimiento.Table.Rows.Cast(Of DataRow)().Any(
+                Function(otra) String.Equals(otra("tipo_operacion").ToString(), "DELETE", StringComparison.OrdinalIgnoreCase) AndAlso
+                    String.Equals(otra("tabla_afectada").ToString(), tabla, StringComparison.OrdinalIgnoreCase) AndAlso
+                    otra("id_tabla_afectada").ToString() = idLocal) Then
+                Return InformarVerificacionReplica(movimiento, identificacion, "El alta de recuperación espera la resolución del DELETE.")
+            End If
+            Return CompletarAltaReplicaVerificada(tabla, campoId, idLocal, datosLocales.Rows(0), movimiento,
+                                                  lecturaCompleta, If(altaDeRecuperacion, identidad, Nothing),
+                                                  identificacion, consultar, ejecutarPortal)
         End If
 
         Dim guidSistema As Object = Nothing
@@ -2398,7 +2650,7 @@ Public Class frmInterface
                 Return False
             End If
             Using coincidencia As DataTable = consultar("SELECT 1 FROM " & tabla & " WHERE guid_system = @guid", guidSistema)
-                If coincidencia.Rows.Count <> 1 Then
+                If coincidencia Is Nothing OrElse coincidencia.Rows.Count <> 1 Then
                     AgregarLog(100, "Réplica: no se confirmó el alta por guid_system en " & referencia)
                     Return False
                 End If
@@ -2417,6 +2669,58 @@ Public Class frmInterface
         Return True
     End Function
 
+    Private Function CompletarAltaReplicaVerificada(ByVal tabla As String, ByVal campoId As String, ByVal idLocal As String,
+                                                    ByVal fila As DataRow, ByVal movimiento As DataRow, ByVal lecturaCompleta As Boolean,
+                                                    ByVal identidad As String(), ByVal referencia As String,
+                                                    ByVal consultar As Func(Of String, Object, DataTable),
+                                                    ByVal ejecutarPortal As Func(Of String, Dictionary(Of String, Object), Boolean)) As Boolean
+        Dim clave As Long
+        If Not PuedeVerificarReplica(movimiento) Then Return False
+        If Not lecturaCompleta OrElse Not Long.TryParse(idLocal, clave) Then
+            Return InformarVerificacionReplica(movimiento, referencia, "No se confirmó la lectura local del alta.")
+        End If
+        Dim campos = fila.Table.Columns.Cast(Of DataColumn)().Select(Function(columna) columna.ColumnName).ToArray()
+        Using destino As DataTable = LeerDestinoReplica(tabla, campoId, clave, consultar)
+            If destino Is Nothing OrElse destino.Rows.Count <> 1 OrElse Not destino.Columns.Contains(campoId) Then
+                Return InformarVerificacionReplica(movimiento, referencia, "No se confirmó la lectura del portal para el alta.")
+            End If
+            If Not destino.Rows(0).IsNull(campoId) Then
+                If destino.Columns.Count = campos.Length AndAlso CoincidenCamposReplica(fila, destino.Rows(0), campos) Then
+                    Return InformarVerificacionReplica(movimiento, referencia, "INSERT confirmado: la fila del portal coincide campo por campo.", True)
+                End If
+                Return InformarVerificacionReplica(movimiento, referencia, "El ID ya existe en el portal y su contenido difiere.")
+            End If
+        End Using
+
+        Dim parametros As New Dictionary(Of String, Object)()
+        Dim condicionAlta As String = Nothing
+        If identidad IsNot Nothing Then
+            Dim motivo As String = ValidarRecuperacionReplica(tabla.ToLowerInvariant(), fila, identidad, consultar, condicionAlta, parametros)
+            If motivo IsNot Nothing Then Return InformarVerificacionReplica(movimiento, referencia, motivo)
+        End If
+
+        Dim columnas As New List(Of String)()
+        For Each campo As String In campos
+            parametros.Add("@alta" & columnas.Count.ToString(), fila(campo))
+            columnas.Add("`" & campo.Replace("`", "``") & "`")
+        Next
+        Dim valores = Enumerable.Range(0, columnas.Count).Select(Function(indice) "@alta" & indice.ToString())
+        Dim sql As String = "INSERT INTO `" & tabla & "` (" & String.Join(",", columnas) & ") "
+        If condicionAlta Is Nothing Then
+            sql &= "VALUES (" & String.Join(",", valores) & ")"
+        Else
+            sql &= "SELECT " & String.Join(",", valores) & " FROM DUAL WHERE " & condicionAlta
+        End If
+        ejecutarPortal(sql, parametros)
+        Using destino As DataTable = LeerDestinoReplica(tabla, campoId, clave, consultar)
+            If destino IsNot Nothing AndAlso destino.Rows.Count = 1 AndAlso destino.Columns.Count = campos.Length AndAlso
+               Not destino.Rows(0).IsNull(campoId) AndAlso CoincidenCamposReplica(fila, destino.Rows(0), campos) Then
+                Return InformarVerificacionReplica(movimiento, referencia, "Alta confirmada campo por campo en el portal.", True)
+            End If
+        End Using
+        Return InformarVerificacionReplica(movimiento, referencia, "No se confirmó el contenido del alta en el portal.")
+    End Function
+
     ''' <summary>
     ''' Envía una columna binaria a la fila indicada del portal.
     ''' </summary>
@@ -2432,16 +2736,19 @@ Public Class frmInterface
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(cmdtext, cx_MySQL_Central)
+                    cmm_Comando.CommandTimeout = 60
                     cmm_Comando.Parameters.AddWithValue("?File", Imagen)
                     cmm_Comando.Parameters.AddWithValue("@id", IdValor)
                     Dim filas As Integer = cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Central)
                     If confirmarFila AndAlso filas <> 1 Then Return False
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Central, "Update_FotoSistema_Central")
+                RegistrarErrorCentral(ex, cx_MySQL_Central, "Update_FotoSistema_Central", reloj)
                 Return False
             End Try
         End SyncLock
@@ -2710,7 +3017,7 @@ Public Class frmInterface
                                                                  "FROM ssf_cirugiascontrol " & _
                                                                  "where ssf_cirugiascontrol.sinc = 0")
 
-        If ssf_cirugiascontrol_central.Rows.Count = 0 Then
+        If ssf_cirugiascontrol_central Is Nothing OrElse ssf_cirugiascontrol_central.Rows.Count = 0 Then
             Exit Sub
         End If
 
@@ -3126,13 +3433,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(query, cx_MySQL_Admin)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Admin)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Insert_Admin")
+                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Insert_Admin", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3151,13 +3460,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_Admin)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Admin)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Insert_Admin")
+                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Insert_Admin", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3174,25 +3485,27 @@ no_insertar_cx:
     End Property
 
     Public Function tb_Recordset_MySQL_Admin(ByVal Comando As String) As Data.DataTable
-        If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (Not CentralDisponible AndAlso Interlocked.CompareExchange(comprobacionCentralActiva, 0, 0) = 0) Then Return New DataTable()
+        If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (Not CentralDisponible AndAlso Interlocked.CompareExchange(comprobacionCentralActiva, 0, 0) = 0) Then Return Nothing
         SyncLock bloqueoConexionCentral
-            If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (Not CentralDisponible AndAlso Interlocked.CompareExchange(comprobacionCentralActiva, 0, 0) = 0) Then Return New DataTable()
+            If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse (Not CentralDisponible AndAlso Interlocked.CompareExchange(comprobacionCentralActiva, 0, 0) = 0) Then Return Nothing
             If cx_MySQL_Admin.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
-                Return New DataTable()
+                Return Nothing
             End If
             Dim tabla As New DataTable()
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using comandoCentral As New MySqlConnector.MySqlCommand(Comando, cx_MySQL_Admin)
                     Using adaptador As New MySqlConnector.MySqlDataAdapter(comandoCentral)
                         adaptador.Fill(tabla)
+                        RegistrarActividadCentral(cx_MySQL_Admin)
                     End Using
                 End Using
                 Return tabla
             Catch ex As Exception
                 tabla.Dispose()
-                RegistrarErrorCentral(ex, cx_MySQL_Admin, "tb_Recordset_MySQL_Admin")
-                Return New DataTable()
+                RegistrarErrorCentral(ex, cx_MySQL_Admin, "tb_Recordset_MySQL_Admin", reloj)
+                Return Nothing
             End Try
         End SyncLock
     End Function
@@ -3206,13 +3519,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_Admin)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Admin)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Update_Admin")
+                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Update_Admin", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3233,13 +3548,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_Admin)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Admin)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Update_Admin")
+                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Update_Admin", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3249,6 +3566,7 @@ no_insertar_cx:
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
         SyncLock bloqueoConexionCentral
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 If cx_MySQL_Admin.State = ConnectionState.Open Then Return True
                 If cx_MySQL_Admin.State <> ConnectionState.Closed Then cx_MySQL_Admin.Close()
@@ -3261,10 +3579,11 @@ no_insertar_cx:
                 Using comando As New MySqlConnector.MySqlCommand("SET time_zone = 'America/Mexico_City';", cx_MySQL_Admin)
                     comando.CommandTimeout = 10
                     comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Admin)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Test_MySQL_Admin")
+                RegistrarErrorCentral(ex, cx_MySQL_Admin, "Test_MySQL_Admin", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3281,13 +3600,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(query, cx_MySQL_CentralAsync)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsync)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Insert_CentralAsync")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Insert_CentralAsync", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3306,13 +3627,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsync)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsync)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Insert_CentralAsync")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Insert_CentralAsync", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3329,26 +3652,28 @@ no_insertar_cx:
     End Property
 
     Public Function tb_Recordset_MySQL_CentralAsync(ByVal Comando As String, Optional ByVal guidSistema As Object = Nothing) As Data.DataTable
-        If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return New DataTable()
+        If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
         SyncLock bloqueoConexionCentral
-            If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return New DataTable()
+            If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
             If cx_MySQL_CentralAsync.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
-                Return New DataTable()
+                Return Nothing
             End If
             Dim tabla As New DataTable()
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using comandoCentral As New MySqlConnector.MySqlCommand(Comando, cx_MySQL_CentralAsync)
-                    If guidSistema IsNot Nothing Then comandoCentral.Parameters.AddWithValue("@guid", guidSistema)
+                    AgregarParametrosConsultaCentral(comandoCentral, guidSistema, "@guid")
                     Using adaptador As New MySqlConnector.MySqlDataAdapter(comandoCentral)
                         adaptador.Fill(tabla)
+                        RegistrarActividadCentral(cx_MySQL_CentralAsync)
                     End Using
                 End Using
                 Return tabla
             Catch ex As Exception
                 tabla.Dispose()
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "tb_Recordset_MySQL_CentralAsync")
-                Return New DataTable()
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "tb_Recordset_MySQL_CentralAsync", reloj)
+                Return Nothing
             End Try
         End SyncLock
     End Function
@@ -3362,19 +3687,22 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsync)
                     If parametros IsNot Nothing Then
                         For Each parametro As KeyValuePair(Of String, Object) In parametros
                             cmm_Comando.Parameters.AddWithValue(parametro.Key, parametro.Value)
+                            If TypeOf parametro.Value Is Byte() Then cmm_Comando.CommandTimeout = 60
                         Next
                     End If
                     Dim filas As Integer = cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsync)
                     If parametros IsNot Nothing AndAlso filas <> 1 Then Return False
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Update_CentralAsync")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Update_CentralAsync", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3395,13 +3723,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsync)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsync)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Update_CentralAsync")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Update_CentralAsync", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3411,6 +3741,7 @@ no_insertar_cx:
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
         SyncLock bloqueoConexionCentral
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 If cx_MySQL_CentralAsync.State = ConnectionState.Open Then Return True
                 If cx_MySQL_CentralAsync.State <> ConnectionState.Closed Then cx_MySQL_CentralAsync.Close()
@@ -3423,10 +3754,11 @@ no_insertar_cx:
                 Using comando As New MySqlConnector.MySqlCommand("SET time_zone = 'America/Mexico_City';", cx_MySQL_CentralAsync)
                     comando.CommandTimeout = 10
                     comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsync)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Test_MySQL_CentralAsync")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Test_MySQL_CentralAsync", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3444,16 +3776,19 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(cmdtext, cx_MySQL_CentralAsync)
+                    cmm_Comando.CommandTimeout = 60
                     cmm_Comando.Parameters.AddWithValue("?File", Imagen)
                     cmm_Comando.Parameters.AddWithValue("@id", IdValor)
                     Dim filas As Integer = cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsync)
                     If confirmarFila AndAlso filas <> 1 Then Return False
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Update_FotoSistema_CentralAsync")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Update_FotoSistema_CentralAsync", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3468,14 +3803,16 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsync)
                     If claveReplica IsNot Nothing Then cmm_Comando.Parameters.AddWithValue("@clave", claveReplica)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsync)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Delete_CentralAsync")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsync, "Delete_CentralAsync", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3493,13 +3830,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(query, cx_MySQL_CentralAsyncALM)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsyncALM)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Insert_CentralAsyncALM")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Insert_CentralAsyncALM", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3518,13 +3857,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsyncALM)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsyncALM)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Insert_CentralAsyncALM")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Insert_CentralAsyncALM", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3541,26 +3882,28 @@ no_insertar_cx:
     End Property
 
     Public Function tb_Recordset_MySQL_CentralAsyncALM(ByVal Comando As String, Optional ByVal guidSistema As Object = Nothing) As Data.DataTable
-        If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return New DataTable()
+        If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
         SyncLock bloqueoConexionCentral
-            If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return New DataTable()
+            If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
             If cx_MySQL_CentralAsyncALM.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
-                Return New DataTable()
+                Return Nothing
             End If
             Dim tabla As New DataTable()
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using comandoCentral As New MySqlConnector.MySqlCommand(Comando, cx_MySQL_CentralAsyncALM)
-                    If guidSistema IsNot Nothing Then comandoCentral.Parameters.AddWithValue("@guid", guidSistema)
+                    AgregarParametrosConsultaCentral(comandoCentral, guidSistema, "@guid")
                     Using adaptador As New MySqlConnector.MySqlDataAdapter(comandoCentral)
                         adaptador.Fill(tabla)
+                        RegistrarActividadCentral(cx_MySQL_CentralAsyncALM)
                     End Using
                 End Using
                 Return tabla
             Catch ex As Exception
                 tabla.Dispose()
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "tb_Recordset_MySQL_CentralAsyncALM")
-                Return New DataTable()
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "tb_Recordset_MySQL_CentralAsyncALM", reloj)
+                Return Nothing
             End Try
         End SyncLock
     End Function
@@ -3574,19 +3917,22 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsyncALM)
                     If parametros IsNot Nothing Then
                         For Each parametro As KeyValuePair(Of String, Object) In parametros
                             cmm_Comando.Parameters.AddWithValue(parametro.Key, parametro.Value)
+                            If TypeOf parametro.Value Is Byte() Then cmm_Comando.CommandTimeout = 60
                         Next
                     End If
                     Dim filas As Integer = cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsyncALM)
                     If parametros IsNot Nothing AndAlso filas <> 1 Then Return False
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Update_CentralAsyncALM")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Update_CentralAsyncALM", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3607,13 +3953,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsyncALM)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsyncALM)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Update_CentralAsyncALM")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Update_CentralAsyncALM", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3623,6 +3971,7 @@ no_insertar_cx:
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
         SyncLock bloqueoConexionCentral
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 If cx_MySQL_CentralAsyncALM.State = ConnectionState.Open Then Return True
                 If cx_MySQL_CentralAsyncALM.State <> ConnectionState.Closed Then cx_MySQL_CentralAsyncALM.Close()
@@ -3635,10 +3984,11 @@ no_insertar_cx:
                 Using comando As New MySqlConnector.MySqlCommand("SET time_zone = 'America/Mexico_City';", cx_MySQL_CentralAsyncALM)
                     comando.CommandTimeout = 10
                     comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsyncALM)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Test_MySQL_CentralAsyncALM")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Test_MySQL_CentralAsyncALM", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3656,16 +4006,19 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(cmdtext, cx_MySQL_CentralAsyncALM)
+                    cmm_Comando.CommandTimeout = 60
                     cmm_Comando.Parameters.AddWithValue("?File", Imagen)
                     cmm_Comando.Parameters.AddWithValue("@id", IdValor)
                     Dim filas As Integer = cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsyncALM)
                     If confirmarFila AndAlso filas <> 1 Then Return False
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Update_FotoSistema_CentralAsyncALM")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Update_FotoSistema_CentralAsyncALM", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3680,14 +4033,16 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_CentralAsyncALM)
                     If claveReplica IsNot Nothing Then cmm_Comando.Parameters.AddWithValue("@clave", claveReplica)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_CentralAsyncALM)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Delete_CentralAsyncALM")
+                RegistrarErrorCentral(ex, cx_MySQL_CentralAsyncALM, "Delete_CentralAsyncALM", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3705,13 +4060,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(query, cx_MySQL_Central)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Central)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Central, "Insert_Central")
+                RegistrarErrorCentral(ex, cx_MySQL_Central, "Insert_Central", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3730,13 +4087,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_Central)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Central)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Central, "Insert_Central")
+                RegistrarErrorCentral(ex, cx_MySQL_Central, "Insert_Central", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3752,28 +4111,43 @@ no_insertar_cx:
 
     End Property
 
+    Private Shared Sub AgregarParametrosConsultaCentral(ByVal comando As MySqlConnector.MySqlCommand, ByVal valorFiltro As Object,
+                                                        ByVal nombreParametro As String)
+        Dim parametros As Dictionary(Of String, Object) = TryCast(valorFiltro, Dictionary(Of String, Object))
+        If parametros IsNot Nothing Then
+            For Each parametro As KeyValuePair(Of String, Object) In parametros
+                comando.Parameters.AddWithValue(parametro.Key, parametro.Value)
+            Next
+        ElseIf valorFiltro IsNot Nothing Then
+            comando.Parameters.AddWithValue(nombreParametro, valorFiltro)
+        End If
+    End Sub
+
     Public Function tb_Recordset_MySQL_Central(ByVal Comando As String, Optional ByVal valorFiltro As Object = Nothing,
-                                              Optional ByVal nombreParametro As String = "@guid") As Data.DataTable
-        If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return New DataTable()
+                                              Optional ByVal nombreParametro As String = "@guid", Optional descargaBinaria As Boolean = False) As Data.DataTable
+        If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
         SyncLock bloqueoConexionCentral
-            If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return New DataTable()
+            If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 OrElse Not CentralDisponible Then Return Nothing
             If cx_MySQL_Central.State <> ConnectionState.Open Then
                 NotificarDesconexionCentral()
-                Return New DataTable()
+                Return Nothing
             End If
             Dim tabla As New DataTable()
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using comandoCentral As New MySqlConnector.MySqlCommand(Comando, cx_MySQL_Central)
-                    If valorFiltro IsNot Nothing Then comandoCentral.Parameters.AddWithValue(nombreParametro, valorFiltro)
+                    If descargaBinaria Then comandoCentral.CommandTimeout = 60
+                    AgregarParametrosConsultaCentral(comandoCentral, valorFiltro, nombreParametro)
                     Using adaptador As New MySqlConnector.MySqlDataAdapter(comandoCentral)
                         adaptador.Fill(tabla)
+                        RegistrarActividadCentral(cx_MySQL_Central)
                     End Using
                 End Using
                 Return tabla
             Catch ex As Exception
                 tabla.Dispose()
-                RegistrarErrorCentral(ex, cx_MySQL_Central, "tb_Recordset_MySQL_Central")
-                Return New DataTable()
+                RegistrarErrorCentral(ex, cx_MySQL_Central, "tb_Recordset_MySQL_Central", reloj)
+                Return Nothing
             End Try
         End SyncLock
     End Function
@@ -3787,19 +4161,22 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_Central)
                     If parametros IsNot Nothing Then
                         For Each parametro As KeyValuePair(Of String, Object) In parametros
                             cmm_Comando.Parameters.AddWithValue(parametro.Key, parametro.Value)
+                            If TypeOf parametro.Value Is Byte() Then cmm_Comando.CommandTimeout = 60
                         Next
                     End If
                     Dim filas As Integer = cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Central)
                     If parametros IsNot Nothing AndAlso filas <> 1 Then Return False
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Central, "Update_Central")
+                RegistrarErrorCentral(ex, cx_MySQL_Central, "Update_Central", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3820,13 +4197,15 @@ no_insertar_cx:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_Central)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Central)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Central, "Update_Central")
+                RegistrarErrorCentral(ex, cx_MySQL_Central, "Update_Central", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3836,6 +4215,7 @@ no_insertar_cx:
         If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
         SyncLock bloqueoConexionCentral
             If Interlocked.CompareExchange(cerrandoRobot, 0, 0) <> 0 OrElse Interlocked.CompareExchange(robotActivo, 0, 0) = 0 Then Return False
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 If cx_MySQL_Central.State = ConnectionState.Open Then Return True
                 If cx_MySQL_Central.State <> ConnectionState.Closed Then cx_MySQL_Central.Close()
@@ -3848,10 +4228,11 @@ no_insertar_cx:
                 Using comando As New MySqlConnector.MySqlCommand("SET time_zone = 'America/Mexico_City';", cx_MySQL_Central)
                     comando.CommandTimeout = 10
                     comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Central)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Central, "Test_MySQL_Central")
+                RegistrarErrorCentral(ex, cx_MySQL_Central, "Test_MySQL_Central", reloj)
                 Return False
             End Try
         End SyncLock
@@ -3941,14 +4322,16 @@ intenta_otravz:
                 NotificarDesconexionCentral()
                 Return False
             End If
+            Dim reloj = System.Diagnostics.Stopwatch.StartNew()
             Try
                 Using cmm_Comando As New MySqlConnector.MySqlCommand(Cadena, cx_MySQL_Central)
                     If claveReplica IsNot Nothing Then cmm_Comando.Parameters.AddWithValue("@clave", claveReplica)
                     cmm_Comando.ExecuteNonQuery()
+                    RegistrarActividadCentral(cx_MySQL_Central)
                 End Using
                 Return True
             Catch ex As Exception
-                RegistrarErrorCentral(ex, cx_MySQL_Central, "Delete_Central")
+                RegistrarErrorCentral(ex, cx_MySQL_Central, "Delete_Central", reloj)
                 Return False
             End Try
         End SyncLock
@@ -4406,7 +4789,7 @@ intenta_otravz:
 
                 'Proceso en segundo plano
                 IniciarProcesosSP()
-                Interlocked.Exchange(proximaComprobacionCentralTicks, DateTime.UtcNow.AddSeconds(30).Ticks)
+                Interlocked.Exchange(proximaComprobacionCentralTicks, DateTime.UtcNow.AddSeconds(60).Ticks)
             Else
                 Me.Text = Me.Text & " " & Application.ProductVersion
                 chkActivar.Checked = True
@@ -5372,6 +5755,7 @@ no_insertar:
             Using pendientes As DataTable = tb_Recordset_MySQL_Central(
                 "SELECT * FROM " & tabla & " WHERE sinc_system = 1 AND guid_system IS NOT NULL " &
                 "AND TRIM(guid_system) <> '' AND id > @id ORDER BY id LIMIT 50", ultimoId, "@id")
+                If pendientes Is Nothing Then Exit Sub
                 If pendientes.Rows.Count = 0 Then
                     ultimoIdDescargaPortal(tabla) = 0
                     Continue For
@@ -5422,7 +5806,7 @@ no_insertar:
             If Not Long.TryParse(idPadrePortal, idPadre) OrElse idPadre <= 0 Then Return False
             Using servicioPortal As DataTable = tb_Recordset_MySQL_Central(
                 "SELECT guid_system FROM tb_servicios_sistemas WHERE id = @id", idPadre, "@id")
-                If servicioPortal.Rows.Count <> 1 Then Return False
+                If servicioPortal Is Nothing OrElse servicioPortal.Rows.Count <> 1 Then Return False
                 Dim guidPadre As String = servicioPortal.Rows(0)("guid_system").ToString()
                 If String.IsNullOrWhiteSpace(guidPadre) Then Return False
                 Using servicioLocal As DataTable = tb_Recordset_MySQL_local(
@@ -5498,9 +5882,9 @@ no_insertar:
         tb_servicios_sistemas = tb_Recordset_MySQL_Central("SELECT " & _
                                                           "tss.* " & _
                                                           "FROM tb_servicios_sistemas tss " & _
-                                                          "where tss.sinc = 1 AND tss.firmado = 1 LIMIT 5")
+                                                          "where tss.sinc = 1 AND tss.firmado = 1 LIMIT 5", descargaBinaria:=True)
 
-        If tb_servicios_sistemas.Rows.Count = 0 Then
+        If tb_servicios_sistemas Is Nothing OrElse tb_servicios_sistemas.Rows.Count = 0 Then
             Exit Sub
         End If
 
@@ -5644,9 +6028,9 @@ no_insertar:
         tb_foto_activo_fijo = tb_Recordset_MySQL_Central("SELECT " & _
                                                           "t.Id, t.foto, t.sinc " & _
                                                           "FROM tb_almacen_existencias_series2 t " & _
-                                                          "where t.sinc = 1 LIMIT 5")
+                                                          "where t.sinc = 1 LIMIT 5", descargaBinaria:=True)
 
-        If tb_foto_activo_fijo.Rows.Count = 0 Then
+        If tb_foto_activo_fijo Is Nothing OrElse tb_foto_activo_fijo.Rows.Count = 0 Then
             Exit Sub
         End If
 
